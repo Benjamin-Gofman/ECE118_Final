@@ -111,3 +111,8 @@ include nbproject/Makefile-impl.mk
 
 # include project make variables
 include nbproject/Makefile-variables.mk
+
+# Recreate missing MPLAB compiler-flag markers after extraction.
+.generated_files/flags/%:
+	@$(MKDIR) "$(@D)"
+	@echo $(@F) > "$@"

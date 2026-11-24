@@ -21,6 +21,16 @@
 #include <pwm.h>
 #include "Motor.h"
 
+// Keep a software mirror of commanded PWM so Navigation can detect loops.
+static unsigned int trackedLeftPWM = 0u, trackedRightPWM = 0u;
+static unsigned char trackedLeftForward = FORWARD, trackedRightForward = FORWARD;
+int Motor_GetSignedLeftPWM(void) {
+    return trackedLeftForward == FORWARD ? (int)trackedLeftPWM : -(int)trackedLeftPWM;
+}
+int Motor_GetSignedRightPWM(void) {
+    return trackedRightForward == FORWARD ? (int)trackedRightPWM : -(int)trackedRightPWM;
+}
+
 // Left motor pins
 #define LEFT_PWM       PWM_PORTZ06
 #define LEFT_IN1_TRIS  PORTZ11_TRIS
@@ -42,6 +52,8 @@ void Motor_Init(void) {
     RIGHT_IN3_TRIS = 0;
     RIGHT_IN4_TRIS = 0;
 
+    trackedLeftPWM = trackedRightPWM = 0u;
+    trackedLeftForward = trackedRightForward = FORWARD;
     // Initialize direction inputs
     LEFT_IN1_LAT = 0;
     LEFT_IN2_LAT = 0;
@@ -62,12 +74,14 @@ void Motor_Init(void) {
 
 void Motor_SetLeftDirection(unsigned char forward) {
     // 10 = forward, 01 = reverse
+    trackedLeftForward = forward ? FORWARD : REVERSE;
     LEFT_IN1_LAT = forward;
     LEFT_IN2_LAT = !forward;
 }
 
 void Motor_SetRightDirection(unsigned char forward) {
     // 10 = forward, 01 = reverse
+    trackedRightForward = forward ? FORWARD : REVERSE;
     RIGHT_IN3_LAT = forward;
     RIGHT_IN4_LAT = !forward;
 }
@@ -83,6 +97,7 @@ void Motor_SetLeftSpeed(unsigned int speed) {
         speed = MAX_PWM;
     }
 
+    trackedLeftPWM = speed;
     PWM_SetDutyCycle(LEFT_PWM, speed);
 }
 
@@ -92,6 +107,7 @@ void Motor_SetRightSpeed(unsigned int speed) {
         speed = MAX_PWM;
     }
 
+    trackedRightPWM = speed;
     PWM_SetDutyCycle(RIGHT_PWM, speed);
 }
 
@@ -123,6 +139,7 @@ void Motor_TurnLeft(unsigned int speed) {
 }
 
 void Motor_Stop(void) {
+    trackedLeftPWM = trackedRightPWM = 0u;
     // Stop both motors
     PWM_SetDutyCycle(LEFT_PWM, 0); // Left motor off
     PWM_SetDutyCycle(RIGHT_PWM, 0); // Right motor off

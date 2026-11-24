@@ -9,6 +9,11 @@
 #define SLOW_PWM       600u // 60% PWM
 #define SNAIL_PWM      400u // 40% PWM
 
+// Read signed commanded PWM, shared by hardware and the simulator.
+// These values describe motor commands, not measured physical movement.
+int Motor_GetSignedLeftPWM(void);
+int Motor_GetSignedRightPWM(void);
+
 // Initialize motor pins and PWM
 void Motor_Init(void);
 

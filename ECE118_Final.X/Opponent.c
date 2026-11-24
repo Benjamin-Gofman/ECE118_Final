@@ -40,6 +40,10 @@ const char *Opponent_GetStateName(void) {
     return index < 7u ? names[index] : "OPP_UNKNOWN";
 }
 
+/* These queries do not change the original opponent state machine. */
+unsigned char Opponent_IsApproaching(void) { return state == OPP_APPROACH; }
+unsigned char Opponent_IsBackingOff(void) { return state == OPP_BACKOFF; }
+
 /* Initialize opponent detection and reset the search */
 void Opponent_Init(void) {
     BEACON_TRIS = 1;

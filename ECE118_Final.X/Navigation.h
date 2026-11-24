@@ -4,6 +4,18 @@
 #include "ES_Configure.h"
 #include "ES_Events.h"
 
+// Shared navigation states used by the robot and simulator.
+typedef enum {
+    FIND_TAPE,
+    FOLLOW_TAPE,
+    BOUNDARY_BACK_UP,
+    BOUNDARY_TURN,
+    BUMPED,
+    SHOOT_AT_TOWER,
+    FIND_OPPONENT,
+    DONE // Navigation has completed.
+} MovementState;
+
 // ES_Framework.c, ES_Initialize() calls this to save the service number and queue ES_INIT
 uint8_t InitNavigation(uint8_t priority);
 
