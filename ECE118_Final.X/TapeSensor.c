@@ -1,61 +1,46 @@
-/*
- * Initializes and reads the tape sensor inputs
- */
+/* Initializes and reads the tape sensor inputs / */
 
 #include <xc.h>
 #include <IO_Ports.h>
 #include "TapeSensor.h"
+#include "ES_Configure.h"
 
+/* Only enabled groups get input pin configuration and reads. */
 char TapeSensor_Init(void) {
-    // Set the 7 sensor pins as inputs
-    FRONT_LEFT_TRIS = 1;
-    FRONT_CENTER_TRIS = 1;
-    FRONT_RIGHT_TRIS = 1;
-    REAR_LEFT_TRIS = 1;
-    REAR_CENTER_TRIS = 1;
-    REAR_RIGHT_TRIS = 1;
-    TOP_TRIS = 1;
-
+    if (ENABLE_FRONT_SENSORS) {
+        FRONT_LEFT_TRIS = 1;
+        FRONT_CENTER_TRIS = 1;
+        FRONT_RIGHT_TRIS = 1;
+    }
+    if (ENABLE_BACK_SENSORS) {
+        REAR_LEFT_TRIS = 1;
+        REAR_CENTER_TRIS = 1;
+        REAR_RIGHT_TRIS = 1;
+    }
+    if (ENABLE_TOP_SENSOR) TOP_TRIS = 1;
     return SUCCESS;
 }
 
-char TapeSensor_ReadValues(unsigned int readings[6]) {
-    // Check for an array
-    if (readings == 0) {
-        return ERROR;
+/* Read ONLY the tape sensors at the leading end of the robot. */
+char TapeSensor_ReadDirection(int reverse, unsigned char tape[6]) {
+    if (!tape) return ERROR;
+    for (int i = 0; i < 6; ++i) tape[i] = 0;
+
+    if (reverse) {
+        if (!ENABLE_BACK_SENSORS) return ERROR;
+        tape[3] = REAR_LEFT ? 1 : 0;
+        tape[4] = REAR_CENTER ? 1 : 0;
+        tape[5] = REAR_RIGHT ? 1 : 0;
+    } else {
+        if (!ENABLE_FRONT_SENSORS) return ERROR;
+        tape[0] = FRONT_LEFT ? 1 : 0;
+        tape[1] = FRONT_CENTER ? 1 : 0;
+        tape[2] = FRONT_RIGHT ? 1 : 0;
     }
-
-    // Read the 6 ground sensors
-    readings[0] = FRONT_LEFT;
-    readings[1] = FRONT_CENTER;
-    readings[2] = FRONT_RIGHT;
-    readings[3] = REAR_LEFT;
-    readings[4] = REAR_CENTER;
-    readings[5] = REAR_RIGHT;
-
     return SUCCESS;
 }
 
-char TapeSensor_CheckTape(unsigned int readings[6], unsigned char onTape[6]) {
-    // Check that both are arrays
-    if (readings == 0 || onTape == 0) {
-        return ERROR;
-    }
-
-    for (unsigned int sensor = 0u; sensor < 6u; sensor++) {
-        if (readings[sensor] == 1) {
-            //  HIGH = sensor sees black tape
-            onTape[sensor] = 1u;
-        } else {
-            // LOW = sensor sees white floor
-            onTape[sensor] = 0u;
-        }
-    }
-
-    return SUCCESS;
-}
-
+/* Read the separate TOP/banner input. */
 unsigned char TapeSensor_CheckBanner(void) {
-    // Return 1 if HIGH and 0 if LOW
-    return TOP;
+    return ENABLE_TOP_SENSOR ? (TOP ? 1 : 0) : 0;
 }

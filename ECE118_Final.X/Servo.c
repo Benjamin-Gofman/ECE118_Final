@@ -1,50 +1,67 @@
-/*
- * Controls three servos independently
- */
-
-#include <RC_Servo.h>
 #include "Servo.h"
 
-// Servo signal pins
-#define SERVO_1_PIN RC_PORTX03
-#define SERVO_2_PIN RC_PORTX04
+static ServoPhase phase = SERVO_IDLE;
+static uint32_t phaseSince; // Start time of the current phase
 
-// Servo 1 positions in microseconds
-#define SERVO_1_CLOSED_PULSE 1500
-#define SERVO_1_OPEN_PULSE   1700
-
-// Servo 2 positions in microseconds
-#define SERVO_2_CLOSED_PULSE 1500
-#define SERVO_2_OPEN_PULSE   1700
-
-void Servo1_Open(void) {
-    // Move servo 1 to its open position
-    RC_SetPulseTime(SERVO_1_PIN, SERVO_1_OPEN_PULSE);
-}
-
-void Servo1_Close(void) {
-    // Move servo 1 to its closed position
-    RC_SetPulseTime(SERVO_1_PIN, SERVO_1_CLOSED_PULSE);
-}
-
-void Servo2_Open(void) {
-    // Move servo 2 to its open position
-    RC_SetPulseTime(SERVO_2_PIN, SERVO_2_OPEN_PULSE);
-}
-
-void Servo2_Close(void) {
-    // Move servo 2 to its closed position
-    RC_SetPulseTime(SERVO_2_PIN, SERVO_2_CLOSED_PULSE);
-}
-
-void Servo_Init(void) {
-    // Initialize the servo library 
+/* Register both servo pins and put the gates in their starting positions */ 
+void Servo_Init(void) { 
     RC_Init();
+    RC_AddPins(BRIDGE_SERVO_PIN | FEEDER_SERVO_PIN);
+    Servo_CancelShot();
+}
 
-    // Register the three servo signal pins
-    RC_AddPins(SERVO_1_PIN | SERVO_2_PIN);
+/* Lower the bridge and start the delay before opening the feeder */
+void Servo_StartShot(uint32_t now) {
+    RC_SetPulseTime(BRIDGE_SERVO_PIN, BRIDGE_OPEN_US);
+    phase = SERVO_BRIDGE_OPENING;
+    phaseSince = now;
+}
 
-    // Start closed
-    Servo1_Close();
-    Servo2_Close();
+/* Advance the shot on each timer tick and return 1 after the bridge's closing delay */
+int Servo_UpdateShot(uint32_t now) {
+    uint32_t elapsed = now - phaseSince;
+
+    switch (phase) {
+        case SERVO_BRIDGE_OPENING:
+            if (elapsed < BETWEEN_GATES_MS) return 0;
+
+            RC_SetPulseTime(FEEDER_SERVO_PIN, BACK_OPEN_US);
+            phase = SERVO_FEEDING;
+            break;
+
+        case SERVO_FEEDING:
+            if (elapsed < BACK_OPEN_MS) return 0;
+
+            // Close the feeder while the bridge stays down
+            RC_SetPulseTime(FEEDER_SERVO_PIN, BACK_CLOSED_US);
+            phase = SERVO_BRIDGE_HOLD;
+            break;
+
+        case SERVO_BRIDGE_HOLD:
+            if (elapsed < BRIDGE_AFTER_FEED_MS) return 0;
+
+            RC_SetPulseTime(BRIDGE_SERVO_PIN, BRIDGE_CLOSED_US);
+            phase = SERVO_CLOSING;
+            break;
+
+        case SERVO_CLOSING:
+            if (elapsed < BETWEEN_GATES_MS) return 0;
+
+            phase = SERVO_IDLE;
+            return 1;
+
+        case SERVO_IDLE:
+            return 0;
+    }
+
+    // Start the timer for the phase just entered
+    phaseSince = now;
+    return 0;
+}
+
+/* End the shot immediately, close the feeder, and raise the bridge */
+void Servo_CancelShot(void) {
+    RC_SetPulseTime(FEEDER_SERVO_PIN, BACK_CLOSED_US);
+    RC_SetPulseTime(BRIDGE_SERVO_PIN, BRIDGE_CLOSED_US);
+    phase = SERVO_IDLE;
 }

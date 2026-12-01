@@ -1,673 +1,496 @@
-/*
- * Runs tape search, line following, bumper recovery,
- * tower scoring, and opponent search.
+/* FRONT TAPE SENSOR DECISION TABLE (forward direction, bench test)
+ *
+ * FL FM FR  | State          | Left PWM | Right PWM
+ * ----------+----------------+----------+----------
+ *  0  0  0  | FIND_TAPE      | +800     | +800
+ *  1  0  0  | FOLLOW_TAPE    | +500     | +600
+ *  1  1  0  | FOLLOW_TAPE    | +600     | +600
+ *  0  1  0  | FOLLOW_TAPE    | +600     | +500
+ *  *  *  1  | BOUNDARY_TURN  | +600     | -600
+ *
+ * FR takes priority over FL and FM and starts a right pivot.
+ * This table applies to forward tape navigation, not opponent/shooting
+ * states, disabled sensor groups, or a pressed front bumper.
  */
-
 #include <xc.h>
+#include <IO_Ports.h>
+#include "Navigation.h"
 #include "Motor.h"
 #include "TapeSensor.h"
-#include "Bumper.h"
-#include "Navigation.h"
-#include "ES_Framework.h"
-#include "Servo.h"
+#include "Logger.h"
 #include "Opponent.h"
-#include "LineFollowing.h"
+#include "Tower.h"
+#include "Servo.h"
+#include "ES_Configure.h"
+#include "ES_Framework.h"
+#include "ES_Timers.h"
 
-#define LOST_TAPE_STRAIGHT_MS 1500u // Maximum duration of each slow search arc after a bumper escape.
-#define BUMPER_SEARCH_PIVOT_MS 550u // Brief slow pivot to change the search heading instead of stopping permanently.
-#define BOUNDARY_TRACK_CONFIRM_SAMPLES 10 // Require 100 ms of line contact before gentler boundary recovery.
-#define BOUNDARY_RECENT_TURN_MS 300 // Prefer a corrective pivot when a corner is encountered again quickly.
+static int lastTrackLeft = 0, lastTrackMid = 1; // Last known tape tracking position
+static int reverseDrive = 0; // 0=front leading, 1=rear leading
+static int bumperWasPressed = 0; // Detect new FB presses only
+static int clearSamples = 0; // Consecutive right-edge clear samples
+static int recentlyTurned = 0; // Enable short reentry protection
+static int reacquiringAfterTower;      // Use normal PWM until the tape is reacquired
+static int recoverySearch = 0; // Search slowly after a failed turn
+static int lostTapePending = 0; // Debounce brief gaps without losing tracking
+static int runWasEnabled = 0; // Detect inferred OFF -> ON transition
+static int opponentDone = 0; // Two opponent feed cycles have completed
+static int opponentPending = 0; // FB arrived while a tower was firing
+static int fbRetreatForOpponent = 0; // This BACK_UP precedes opponent action
+static uint32_t lostTapeSince = 0; // Time when the robot lost the tape
+static uint32_t stepSince = 0; // Start time of current mode
+static uint32_t lastRecoveryAt = 0; // Start of slower recovery search
+static uint32_t lastTurnExitAt = 0; // Time of last completed boundary pivot
+static uint32_t nextOpponentScanAt = 0; // Retry scans after towers
+static uint8_t priority; // ES service priority
+static RobotState state = FIND_TAPE; // Current global navigation mode
 
-#define TOWER_TARGET_COUNT       2u // Number of towers before opponent search
-#define TIMER_INACTIVE           0u // Timer has not started
-#define TOWER_REARM_MS        3000u // Time between tower shots
-#define BANNER_CLEAR_MS        600u // Banner must disappear before detecting next tower
-#define CORNER_CLEAR_SAMPLES     5u // Require leading middle and right clear for five samples.
-#define SAMPLE_MS               10u // Navigation update interval
-#define BALL_ROLL_MS          1000u // Wait for the ball to roll down the slide
-#define FEED_ACTION_MS         300u // Time for opening or closing feeder
-#define BOUNDARY_BACKUP_MS     180u // Move away from a detected boundary
-#define BOUNDARY_EXTRA_PIVOT_MS 150u // Allow one short extension before holding still.
-#define BOUNDARY_TURN_MS       400u // Maximum turn while checking FM/RM for alignment
-#define BOUNDARY_WIDE_TURN_MS  325u // Maximum turn for sharp FR/RR boundary detection
-#define BOUNDARY_WIDE_MIN_MS   110u // Minimum sharp turn before checking FM/RM
-#define BOUNDARY_FORWARD_FIND_MS 350u // Slow straight travel after a turn, allowing the leading sensors to reach tape.
-
-
-
-static MovementState movement = FIND_TAPE; // Current navigation state
-static unsigned int bannerLowSince = TIMER_INACTIVE; // Confirm banner is no longer detected at the same tower
-#define REVERSE_BUMPER_CLEAR_MS 180u // Minimum straight clearance before searching for tape.
-static uint32_t bumperEscapeStartedAt;
-static unsigned int stepStart; // Timer count
-static unsigned int towerCount = 0; // Tower shots since the last direction change
-static unsigned int lastTowerShotAt = 0; // Require the banner to clear before another shot
-static unsigned char bannerArmed = 1; // Require the banner to clear before another shot
-static unsigned char ballReleased = 0; // Ball not released
-static unsigned char towerTopEnabled = 0; // TOP is allowed only after a confirmed tape acquisition.
-static uint32_t towerAllClearSince = 0; // Beginning of uninterrupted all-zero tape readings.
-static unsigned char towerAllClearActive = 0; // Avoid treating time zero as an invalid timestamp.
-static uint32_t lostTapeSince = 0; // Start of an uninterrupted tape-free interval.
-static unsigned char lostTapeActive = 0;
-static unsigned char towerSkipEvent = 0; // Read-once simulator event; never controls navigation
-/*
- * After a bumper escape, continue searching at the safe recovery speed.
- * Without this guard, LineFollowing() immediately uses DRIVE_PWM (800)
- * when no tape is present, even though BUMPED backed away at SLOW_PWM (600).
- * This flag limits blind travel and periodically adjusts heading without
- * disabling boundary priority, tape tracking, or the tower TOP gate.
- */
-static unsigned char bumperSlowSearch = 0;
-static uint32_t bumperSearchStart = 0; // Start of bounded, slow post-bumper tape reacquisition.
-static unsigned char drivingInReverse = 0; // Current driving direction
-static unsigned char boundaryTravelWasReverse = 0; // Driving direction before boundary recovery
-static unsigned char boundaryWideContact = 0; // Indicates multiple sensors detected the boundary
-static unsigned char tapeEverTracked = 0; // Latches after sustained, genuine line contact; never set by a recovery state alone
-static unsigned char tapeTrackSamples = 0; // Counts consecutive leading-left/middle samples with the right edge clear
-static unsigned char boundaryGentleRecovery = 0; // Use a slower, shorter pivot once the line has been reliably tracked
-static unsigned char boundaryClearSamples = 0; // Counts consecutive readings with boundary sensors clear
-static unsigned char boundaryForwardFind = 0; // Complete a boundary turn with a safe straight tape approach.
-static uint32_t lastBoundaryTurnExit = 0; // Time when the previous boundary turn completed
-static unsigned char previousTurnCompleted = 0; // True after the first completed boundary turn
-static unsigned char boundaryEscapeStoppedByRearTape = 0; // Indicates the backup stopped because the rear sensor detected tape
-static uint8_t navigationPriority;
-
-/* Boundary recovery operates independently of motion-loop detection. */
-/* Returns the driving direction for the simulator */
-unsigned char Navigation_IsDrivingInReverse(void) {
-    return drivingInReverse;
+/* Read front bumpers only when enabled */
+static int FrontBumper(void) {
+    if (!ENABLE_BUMPER) return 0;
+    return !FRONT_BUMPER_LEFT || !FRONT_BUMPER_RIGHT;
 }
 
-/* Returns the current navigation state for the simulator */
-unsigned int Navigation_GetDiagnosticState(void) {
-    return (unsigned int) movement;
+/* Set motor direction and speed from its signed PWM command */
+static void SetPWM(int left, int right) {
+    Motor_SetLeftDirection(left >= 0);
+    Motor_SetRightDirection(right >= 0);
+    Motor_SetLeftSpeed(left >= 0 ? left : -left);
+    Motor_SetRightSpeed(right >= 0 ? right : -right);
 }
 
-/* Read-only diagnostic event for a tower intentionally skipped by the C controller. */
-unsigned char Navigation_GetTowerSkipEvent(void) {
-    unsigned char event = towerSkipEvent;
-    towerSkipEvent = 0;
-    return event;
+/* Apply PWM relative to the current travel direction */
+static void MoveAlong(int leftPWM, int rightPWM) {
+    if (reverseDrive) SetPWM(-leftPWM, -rightPWM);
+    else SetPWM(leftPWM, rightPWM);
 }
 
-unsigned char Navigation_EscapeStoppedByRearTape(void) {
-    return boundaryEscapeStoppedByRearTape; // 1 = backup stopped by tape
-}
-
-static unsigned char TimePassed(unsigned int now, uint32_t milliseconds) {
-    // Return 1 after the current movement step lasts long enough
-    return (uint32_t) (now - stepStart) >= milliseconds;
-}
-
-/* Check FR when moving forward, RR when moving in reverse */
-static unsigned char RightBoundaryDetected(const unsigned char onTape[6],
-        unsigned char reverse) {
-    return onTape[reverse ? 5 : 2] != 0u;
-}
-
-/* Take a wider turn if FR/RR and another leading sensor detect tape */
-static unsigned char WideBoundaryContact(const unsigned char onTape[6],
-        unsigned char reverse) {
-    unsigned char leftOnTape = onTape[reverse ? 3 : 0];
-    unsigned char middleOnTape = onTape[reverse ? 4 : 1];
-    unsigned char rightOnTape = onTape[reverse ? 5 : 2];
-
-    return rightOnTape && (middleOnTape || leftOnTape);
-}
-
-static void BoundaryBackAway(void) {
-    // Drive forward if previously driving in reverse
-    if (boundaryTravelWasReverse) {
-        Motor_Forward(SLOW_PWM);
-    } else {
-        // Drive in reverse if previously driving forward
-        Motor_Reverse(SLOW_PWM);
+/* Set the new navigation state, reset its timer, and clear-sample count */
+static void SetState(RobotState next, uint32_t now) {
+    if (state != next) {
+        state = next;
+        stepSince = now;
+        clearSamples = 0;
     }
 }
 
-/* Turn right after FR detection or left after RR detection. */
-static void BoundaryTurnAwayFromBoundary(void);
-
-
-/* Start boundary recovery and preserve the original driving direction */
-static void StartBoundaryRecovery(uint32_t now,
-        const unsigned char onTape[6]) {
-    boundaryTravelWasReverse = drivingInReverse; // 1 = reverse, 0 = forward
-    boundaryWideContact = WideBoundaryContact(onTape, drivingInReverse);
-    // Once the robot has followed a real line, try a gentler pivot first.
-    // Before first acquisition, retain the proven wide-contact turn/backup.
-    // This decision is latched at entry and does not change mid-recovery.
-    boundaryGentleRecovery = tapeEverTracked;
-    boundaryClearSamples = 0;
-    boundaryForwardFind = 0; // A new boundary event cancels the previous straight approach.
-    boundaryEscapeStoppedByRearTape = 0;
-    stepStart = now;
+/* Reset navigation on a kill switch OFF-to-ON transition and keep UART running */
+static void StartNewRun(uint32_t now) {
+    Logger_Send("CALL StartNewRun()\r\n");
     Motor_Stop();
-    // Pivot in place on wide tape or a quick recontact, in either direction.
-    if (boundaryWideContact || (previousTurnCompleted &&
-            (uint32_t)(now - lastBoundaryTurnExit) < BOUNDARY_RECENT_TURN_MS)) {
-        movement = BOUNDARY_TURN;
-        BoundaryTurnAwayFromBoundary();
-    } else {
-        // Back away for an isolated narrow boundary contact.
-        movement = BOUNDARY_BACK_UP;
-        BoundaryBackAway();
-    }
+    if (ENABLE_BUMPER) Opponent_Cancel();
+    if (ENABLE_TOP_SENSOR) Tower_Cancel();
+    if (ENABLE_BUMPER) Opponent_Init();
+    if (ENABLE_TOP_SENSOR) Tower_Init();
+    opponentDone = 0;
+    opponentPending = 0;
+    fbRetreatForOpponent = 0;
+    nextOpponentScanAt = 0;
+    reacquiringAfterTower = 0;
+    reverseDrive = 0;
+    bumperWasPressed = FrontBumper();
+    state = FIND_TAPE;
+    clearSamples = 0;
+    stepSince = now;
+    lastRecoveryAt = 0;
+    lastTurnExitAt = 0;
+    recentlyTurned = 0;
+    recoverySearch = 0;
+    lostTapePending = 0;
+    lostTapeSince = 0;
+    lastTrackLeft = 0;
+    lastTrackMid = 1;
+    Logger_Send("INIT\r\n");
 }
 
-/* Turn right after FR detection or left after RR detection */
-static void BoundaryTurnAwayFromBoundary(void) {
-    // Do not use the aggressive 600-PWM wide-contact pivot on a line that
-    // has already been tracked: the previous test knocked the robot off it.
-    unsigned int pwm = (boundaryWideContact && !boundaryGentleRecovery) ?
-            SLOW_PWM : SNAIL_PWM;
-    if (boundaryTravelWasReverse) {
-        Motor_TurnLeft(pwm);
-    } else {
-        Motor_TurnRight(pwm);
-    }
-}
-
-/*
- * TOP gating for crossings and line acquisition.
- *
- * Six zero tape readings for 150 ms indicate a possible gap/crossing.
- * Disable TOP in that case, but do not claim the gap is certainly a cross.
- * Re-enable TOP only when tape has returned and navigation is FOLLOW_TAPE.
- * A brief all-zero glitch must not disable tower detection.
- * This routine never changes the robot's movement state or motor output.
- */
-#define TOWER_ALL_CLEAR_CONFIRM_MS 150
-
-static void TrackTowerTapeGap(uint32_t now, const unsigned char tape[6]) {
-    unsigned char anyTape = tape[0] || tape[1] || tape[2] ||
-            tape[3] || tape[4] || tape[5];
-    if (anyTape) {
-        towerAllClearActive = 0;
-        return;
-    }
-    if (!towerAllClearActive) {
-        towerAllClearActive = 1;
-        towerAllClearSince = now;
-    } else if ((uint32_t)(now - towerAllClearSince) >= TOWER_ALL_CLEAR_CONFIRM_MS) {
-        towerTopEnabled = 0;
-    }
-}
-
-static void UpdateTowerTopEnable(const unsigned char tape[6]) {
-    // Only a tracked line permits tower detection; do not enable on empty tape.
-    if (movement == FOLLOW_TAPE &&
-            (tape[0] || tape[1] || tape[2] || tape[3] || tape[4] || tape[5])) {
-        towerTopEnabled = 1;
-    }
-}
-
-/* Feed one ball and update the tower count */
-static void RunTower(unsigned int now) {
-    Motor_Stop();
-
-    // Close the feeder after giving one ball time to pass
-    if (!ballReleased && TimePassed(now, FEED_ACTION_MS)) {
-        Servo2_Close();
-        ballReleased = 1u;
-        stepStart = now;
-    }
-
-    // Wait for the ball to roll down the slide
-    if (!ballReleased || !TimePassed(now, FEED_ACTION_MS + BALL_ROLL_MS)) {
-        return;
-    }
-
-    towerCount++;
-    // Reset for the next tower
-    bannerArmed = 0u;
-    ballReleased = 0u;
-
-    // Search for opponent after two tower shots
-    if (towerCount >= TOWER_TARGET_COUNT) {
-        Opponent_EnableBeacon(1u);
-        Opponent_StartSearch(now);
-        movement = FIND_OPPONENT;
-    } else {
-        movement = FOLLOW_TAPE;
-    }
-}
-
-static void UpdateNavigation(uint32_t now) {
-    unsigned int readings[6];
-    unsigned char onTape[6];
-    unsigned char banner;
-
-    // Stop the robot if the tape sensor readings are invalid
-    if (TapeSensor_ReadValues(readings) != SUCCESS ||
-            TapeSensor_CheckTape(readings, onTape) != SUCCESS) {
-        Motor_Stop();
-        return;
-    }
-
-    // Confirm any tape-free crossing before allowing another tower detection.
-    // This is evaluated on every navigation sample, including recovery states.
-    TrackTowerTapeGap(now, onTape);
-
-    // Stop the robot after completing the run
-    if (movement == DONE) {
-        Motor_Stop();
-        return;
-    }
-
-    // Re-enable TOP only when a FOLLOW_TAPE state has real tape beneath it.
-    UpdateTowerTopEnable(onTape);
-
-    // Ignore boundary tape during opponent search
-    if (movement == FIND_OPPONENT) {
-        Opponent_EnableBeacon(1u);
-        OpponentStatus result = Opponent_Update(now);
-        if (result == OPPONENT_FINISHED || result == OPPONENT_FAILED) {
-            Motor_Stop();
-            movement = DONE;
+/* Read sensors and update navigation, motor commands, and logging on each timer tick */
+static void Tick(uint32_t now) {
+    unsigned char tape[6] = {0}; // FL,FM,FR,RL,RM,RR: 1=black tape
+    int fb = FrontBumper(); // Current front bumper status
+    int left, mid, right; // Three sensors at leading end
+    int banner; // Digital TOP sensor for tower detection
+    int allowed;
+    // Service UART and flash dumps before checking whether the run is enabled
+    Logger_Service(now);
+    allowed = Logger_RunEnabled(now); // Check whether the kill switch allows the run
+    // Stop navigation and motors while the kill switch is OFF
+    if (!allowed) {
+        Logger_Send("BRANCH NAV 1: run disabled\r\n");
+        if (runWasEnabled) {
+            if (ENABLE_BUMPER) Opponent_Cancel();
+            if (ENABLE_TOP_SENSOR) Tower_Cancel();
         }
-        return; // Exit before checking the boundary sensors
+        fbRetreatForOpponent = 0;
+        Motor_Stop();
+        runWasEnabled = 0;
+        Logger_Flush();
+        return;
+    }
+    // Initialize only on a newly enabled run
+    if (!runWasEnabled) {
+        StartNewRun(now);
+        runWasEnabled = 1;
+        /* Begin navigation on the next tick */
+        Logger_Flush();
+        return;
     }
 
-    if (movement == BUMPED) {
-        unsigned char rearBoundary = RightBoundaryDetected(onTape,
-                drivingInReverse);
-        if (rearBoundary) {
-            // A tape hit during bumper escape needs boundary recovery
-            // while preserving the selected travel direction.
-            StartBoundaryRecovery(now, onTape);
-        } else {
-            // Keep the original bounded bumper escape, but steer along tape
-            // whenever the sensors leading in the escape direction can see it.
-            // Previously RunBumperRecovery() commanded -600/-600 throughout,
-            // allowing the robot to drift away from the line during backup.
-            unsigned char leadingLeft = onTape[drivingInReverse ? 3 : 0];
-            unsigned char leadingMiddle = onTape[drivingInReverse ? 4 : 1];
-            unsigned char escapeFinished = RunBumperRecovery(now);
+    // Read only the tape sensors at the leading end
+    TapeSensor_ReadDirection(reverseDrive, tape);
 
-            if (leadingLeft || leadingMiddle) {
-                // Use the existing mirrored line steering; do not modify
-                // normal FOLLOW_TAPE control or the bumper escape timer.
-                LineFollowing(onTape, drivingInReverse);
-            }
-            // Once the front bumper releases, let reverse search start sooner.
-            // Tape detected during the backoff still gets immediate steering above.
-            unsigned char reverseCleared = drivingInReverse && !Bumper_IsPressed() &&
-                    (uint32_t)(now - bumperEscapeStartedAt) >= REVERSE_BUMPER_CLEAR_MS;
-            if (escapeFinished || reverseCleared) {
-                // Preserve confirmed tape tracking across the transition.
-                // Resetting this unconditionally made the next navigation
-                // sample behave like a fresh blind search (DRIVE_PWM=800).
-                Set_TapeFound(leadingLeft || leadingMiddle);
-                bumperSlowSearch = 1;
-                bumperSearchStart = now; // Prevent the next FIND_TAPE tick from accelerating blindly.
-                lostTapeActive = 0;
-                movement = (leadingLeft || leadingMiddle) ? FOLLOW_TAPE : FIND_TAPE;
+    banner = TapeSensor_CheckBanner() == TOP_DETECTED_LEVEL;
+
+    // Handle a new front bumper press
+    if (fb && !bumperWasPressed) {
+        // Switch travel direction only when rear tape sensors are enabled
+        reverseDrive = ENABLE_BACK_SENSORS ? !reverseDrive : 0;
+        Motor_Stop();
+        // Defer opponent handling until the tower finishes feeding
+        recoverySearch = 0;
+        recentlyTurned = 0;
+        if (ENABLE_TOP_SENSOR && state == TOWER_SHOT) {
+            // Log the bumper press and defer any remaining opponent action until tower feeding ends
+            Logger_Send("BRANCH NAV 2: FB during tower shot\r\n");
+            opponentPending = !opponentDone;
+        } else if (!opponentDone) {
+            // Back away before starting the opponent sequence
+            fbRetreatForOpponent = 1;
+            SetState(BOUNDARY_BACK_UP, now);
+            stepSince = now;
+        } else {
+            // Resume the tape search after the opponent sequence is complete
+            Logger_Send("BRANCH NAV 3: FB after opponent done\r\n");
+            SetState(FIND_TAPE, now);
+            stepSince = now;
+        }
+    }
+    bumperWasPressed = fb;
+
+    // Back away after the front bumper hits the opponent
+    if (ENABLE_BUMPER && state == BOUNDARY_BACK_UP && fbRetreatForOpponent) {
+        if (reverseDrive && tape[5]) {
+            // Stop the retreat when the rear-right sensor sees tape
+            Logger_Send("BRANCH NAV 4: rear right blocks retreat\r\n");
+            Motor_Stop();
+        } else {
+            Motor_Reverse(NORMAL_PWM);
+        }
+        if ((now - stepSince) >= FB_RETREAT_MS) {
+            Motor_Stop();
+            fbRetreatForOpponent = 0;
+            if (!ENABLE_FORWARD_SENSOR) {
+                // Skip scan when the forward sensor is disabled
+                Opponent_StartFeeding(now);
+                SetState(OPP_SHOT, now);
+            } else {
+                // Scan 45 degrees left, then 90 degrees right
+                Opponent_Start(now);
+                SetState(OPP_SEARCH, now);
             }
         }
+        Logger_Update(now, state, reverseDrive, fb, tape);
         return;
     }
 
-    if (movement == BOUNDARY_BACK_UP) {
-        unsigned char rearTape = RightBoundaryDetected(onTape,
-                !boundaryTravelWasReverse);
-        if (rearTape) {
-            // An opposite-side boundary stops the backup and starts alignment.
-            // Stop the backup without reversing again, and try normal alignment.
-            boundaryEscapeStoppedByRearTape = 1;
-            Motor_Stop();
-            movement = BOUNDARY_TURN;
-            boundaryClearSamples = 0;
-            stepStart = now;
-            BoundaryTurnAwayFromBoundary();
-        } else if (TimePassed(now, BOUNDARY_BACKUP_MS)) {
-            boundaryEscapeStoppedByRearTape = 0;
-            Motor_Stop();
-            movement = BOUNDARY_TURN;
-            boundaryClearSamples = 0;
-            stepStart = now;
-            BoundaryTurnAwayFromBoundary();
-        } else {
-            BoundaryBackAway();
+    // Opponent.c uses the forward IR filter to find the opponent beacon, then runs the two-shot sequence
+    if (ENABLE_BUMPER && (state == OPP_SEARCH || state == OPP_APPROACH || state == OPP_SHOT)) {
+        OpponentResult result = Opponent_Update(now);
+        if (result == OPP_TARGET_FOUND) {
+            SetState(OPP_APPROACH, now);
+        } else if (result == OPP_SHOT_STARTED) {
+            SetState(OPP_SHOT, now);
+        } else if (result == OPP_FINISHED) {
+            opponentDone = 1;
+            Opponent_Disable();
+            // Resume tape navigation in reverse when rear sensors are enabled
+            reverseDrive = ENABLE_BACK_SENSORS ? 1 : 0;
+            if (Tower_ShotsCompleted() >= TOWER_TARGET_COUNT) SetState(DONE, now);
+            else SetState(FIND_TAPE, now);
+        } else if (result == OPP_NOT_FOUND) {
+            Opponent_Disable();
+            if (Opponent_ShotsCompleted() >= 2) {
+                // Exit timed out after two shots: keep searching for missing towers
+                opponentDone = 1;
+                reverseDrive = ENABLE_BACK_SENSORS ? 1 : 0;
+                if (Tower_ShotsCompleted() >= TOWER_TARGET_COUNT) {
+                    Motor_Stop();
+                    SetState(DONE, now);
+                } else {
+                    SetState(FIND_TAPE, now);
+                }
+            } else {
+                // Report the failed scan and schedule a retry
+                Logger_Send("BRANCH NAV 5: scan failed, retry later\r\n");
+                // Resume the tape search while waiting to retry
+                nextOpponentScanAt = now + OPP_RETRY_MS;
+                SetState(FIND_TAPE, now);
+            }
         }
+        Logger_Update(now, state, reverseDrive, fb, tape);
         return;
     }
 
-    if (movement == BOUNDARY_TURN) {
-        if (Bumper_IsPressed() || Bumper_RearIsPressed()) {
-            // Pause rotation during contact and require fresh alignment samples.
-            boundaryClearSamples = 0;
-            Motor_Stop();
+    // Select the three leading-end tape sensor readings
+    left = tape[reverseDrive ? 3 : 0];
+    mid = tape[reverseDrive ? 4 : 1];
+    right = tape[reverseDrive ? 5 : 2];
+
+    // Stop for a new banner before tape handling can command another turn
+    if (ENABLE_TOP_SENSOR) {
+        int eligible = !fb && (state == BOUNDARY_TURN ||
+                (state == FOLLOW_TAPE && !right && (left || mid)));
+        TowerBannerResult result = Tower_Detect(now, banner, eligible);
+        if (result != TOWER_BANNER_NONE) {
+            if (result == TOWER_BANNER_CONFIRMED) {
+                Tower_StartShot(now);
+                SetState(TOWER_SHOT, now);
+            } else {
+                Motor_Stop();
+            }
+            Logger_Update(now, state, reverseDrive, fb, tape);
             return;
         }
-        // Use FM/RM and FR/RR to check alignment during the turn
-        unsigned char leftOnTape = onTape[boundaryTravelWasReverse ? 3 : 0];
-        unsigned char middleOnTape = onTape[boundaryTravelWasReverse ? 4 : 1];
-        unsigned char rightBoundary = RightBoundaryDetected(onTape,
-                boundaryTravelWasReverse);
-        uint32_t maxMs = (boundaryWideContact && !boundaryGentleRecovery) ?
-                BOUNDARY_WIDE_TURN_MS : BOUNDARY_TURN_MS;
+    }
 
-        // Match reverse recovery in both directions: the leading middle
-        // and right sensors must stay clear before translation resumes.
-        unsigned char requiredSamples = CORNER_CLEAR_SAMPLES;
-        unsigned char candidateTape = !middleOnTape;
-        if (candidateTape && !rightBoundary) {
-            if (boundaryClearSamples < requiredSamples) {
-                boundaryClearSamples++;
-            }
-        } else {
-            boundaryClearSamples = 0u;
-        }
+    // Apply front sensor priority
+    int frontBenchActive = !reverseDrive &&
+            state != DONE && state != TOWER_SHOT && state != OPP_SHOT &&
+            state != OPP_SEARCH && state != OPP_APPROACH;
 
-        // Let either end rotate through the same minimum pivot time.
-        unsigned char captureReady = boundaryClearSamples >= requiredSamples &&
-                TimePassed(now, BOUNDARY_WIDE_MIN_MS);
-        if (captureReady || TimePassed(now, maxMs)) {
-            unsigned char aligned = captureReady && leftOnTape;
+    // FR=1 overrides tracking and immediately pivots right
+    if (frontBenchActive && tape[2]) {
+        lostTapePending = 0;
+        recoverySearch = 0;
+        SetState(BOUNDARY_TURN, now);
+        MoveAlong(NORMAL_PWM, -NORMAL_PWM);
+        Logger_Update(now, state, reverseDrive, fb, tape);
+        return;
+    }
 
-            if (aligned && !rightBoundary) {
-                // Only a stable, clear leading-side line counts as alignment.
-                Motor_Stop();
-                Set_TapeFound(1);
-                movement = FOLLOW_TAPE;
-                stepStart = now;
-                lastBoundaryTurnExit = now;
-                previousTurnCompleted = 1;
+    // Use FAST_PWM when all three front sensors are clear
+    if (frontBenchActive && !left && !mid && !right) {
+        recoverySearch = 0;
+        lostTapePending = 0;
+        SetState(FIND_TAPE, now);
+        int searchPWM = reacquiringAfterTower ? NORMAL_PWM : FAST_PWM;
+        MoveAlong(searchPWM, searchPWM);
+        Logger_Update(now, state, reverseDrive, fb, tape);
+        return;
+    }
+
+    // Block forward drive while the front bumper is held and allow the robot to back away
+    if (fb && !reverseDrive && !fbRetreatForOpponent &&
+            state != OPP_SEARCH && state != OPP_APPROACH && state != OPP_SHOT) {
+        Logger_Send("BRANCH NAV 6: held FB prevents forward movement\r\n");
+        Motor_Stop();
+        Logger_Update(now, state, reverseDrive, fb, tape);
+        return;
+    }
+
+    // Keep the motors stopped after completing all objectives 
+    if (state == DONE) {
+        Motor_Stop();
+        Logger_Update(now, state, reverseDrive, fb, tape);
+        return;
+    }
+
+    // Tower.c controls the motors until the servo finishes releasing the ball
+    if (ENABLE_TOP_SENSOR && state == TOWER_SHOT) {
+        if (Tower_Update(now)) {
+            if (Tower_ShotsCompleted() >= TOWER_TARGET_COUNT && opponentDone) {
+                SetState(DONE, now);
+            } else if (!opponentDone && opponentPending) {
+                // Finish releasing the ball before backing away from the opponent
+                Logger_Send("BRANCH NAV 7: deferred FB after tower feed\r\n");
+                opponentPending = 0;
+                fbRetreatForOpponent = 1;
+                SetState(BOUNDARY_BACK_UP, now);
             } else {
-                if (rightBoundary || boundaryClearSamples < CORNER_CLEAR_SAMPLES) {
-                    // Give the sensors one short extra sweep. If they still
-                    // block the exit, hold position and keep sampling them.
-                    if (TimePassed(now, maxMs + BOUNDARY_EXTRA_PIVOT_MS)) {
-                        Motor_Stop();
-                    } else {
-                        BoundaryTurnAwayFromBoundary();
-                    }
+                // Resume tracking when the leading sensors still see the line
+                lostTapePending = 0;
+                recoverySearch = 0;
+                reacquiringAfterTower = right || !(left || mid);
+                if (reacquiringAfterTower) {
+                    SetState(FIND_TAPE, now);
                 } else {
-                    // The pivot has cleared FR/RR, but the leading sensors are
-                    // not yet over the line. Approach straight at slow speed
-                    // instead of immediately using FIND_TAPE's blind 800 PWM.
-                    // Keep FIND_TAPE until FL/FM (or RL/RM in reverse) is seen.
-                    Set_TapeFound(0);
-                    movement = FIND_TAPE;
-                    boundaryForwardFind = 1;
-                    stepStart = now;
-                    if (drivingInReverse) Motor_Reverse(SLOW_PWM);
-                    else Motor_Forward(SLOW_PWM);
-                    lastBoundaryTurnExit = now;
-                    previousTurnCompleted = 1;
+                    lastTrackLeft = left;
+                    lastTrackMid = mid;
+                    SetState(FOLLOW_TAPE, now);
                 }
             }
-        } else {
-            // Continue turning until clearance or timeout
-            BoundaryTurnAwayFromBoundary();
         }
+        Logger_Update(now, state, reverseDrive, fb, tape);
         return;
     }
 
-    // Start boundary recovery when FR/RR detects tape
-    if (RightBoundaryDetected(onTape, drivingInReverse)) {
-        StartBoundaryRecovery(now, onTape);
+    // Follow tape before starting or retrying an opponent search after both towers
+    if (ENABLE_FORWARD_SENSOR && ENABLE_TOP_SENSOR && ENABLE_BUMPER &&
+            Tower_ShotsCompleted() >= TOWER_TARGET_COUNT && !opponentDone &&
+            (int32_t) (now - nextOpponentScanAt) >= 0 &&
+            state == FOLLOW_TAPE && !right && (left || mid) &&
+            (now - stepSince) >= OPP_RETRY_MS) {
+        Logger_Send("BRANCH NAV 8: periodic full scan retry\r\n");
+        Opponent_StartAfterTowers(now);
+        SetState(OPP_SEARCH, now);
+        Logger_Update(now, state, reverseDrive, fb, tape);
         return;
     }
 
-    if (movement == SHOOT_AT_TOWER) {
-        RunTower(now);
-        return;
+    // Start boundary recovery when the leading right sensor sees tape
+    if (state != BOUNDARY_BACK_UP && state != BOUNDARY_TURN && right) {
+        Motor_Stop();
+        recoverySearch = 0;
+        // Turn again without backing up if the right sensor sees tape soon after a turn
+        if (recentlyTurned && (now - lastTurnExitAt) < TURN_REENTRY_MS)
+            SetState(BOUNDARY_TURN, now);
+        else
+            SetState(BOUNDARY_BACK_UP, now);
     }
 
-    // Before the first FOLLOW_TAPE state the robot is still crossing into
-    // the arena. Ignore TOP during that phase; never count a starting banner.
-    // After FOLLOW_TAPE has occurred, accept TOP without requiring FM/RM to
-    // both be on tape. This avoids skipping a visible tower at a small angle.
-    banner = TapeSensor_CheckBanner();
+    // Boundary recovery must finish before resuming normal line tracking
+    if (state == BOUNDARY_BACK_UP) {
+        // Back away
+        MoveAlong(-NORMAL_PWM, -NORMAL_PWM);
+        if ((now - stepSince) >= BACK_AWAY_MS) {
+            Motor_Stop();
+            SetState(BOUNDARY_TURN, now);
+        }
+        // Turn until the tape clearance or timeout conditions are met
+    } else if (state == BOUNDARY_TURN) {
+        // RIGHT pivot relative to travel, mirrored in reverse
+        MoveAlong(NORMAL_PWM, -NORMAL_PWM);
+        if (!right) {
+            if (clearSamples < TURN_CLEAR_SAMPLES) ++clearSamples;
+        } else clearSamples = 0;
 
-    if (!banner) {
-        if (bannerLowSince == TIMER_INACTIVE) bannerLowSince = now;
-        if (!bannerArmed &&
-                (uint32_t)(now - lastTowerShotAt) >= TOWER_REARM_MS &&
-                (uint32_t)(now - bannerLowSince) >= BANNER_CLEAR_MS) {
-            bannerArmed = 1;
+        // End the turn early if the leading left or middle sensor sees tape and the right sensor stays clear
+        if ((now - stepSince) >= TURN_MIN_MS &&
+                clearSamples >= TURN_CLEAR_SAMPLES && (left || mid)) {
+            Motor_Stop();
+            recoverySearch = 0;
+            lostTapePending = 0;
+            lastTurnExitAt = now;
+            recentlyTurned = 1;
+            reacquiringAfterTower = 0;
+            SetState(FOLLOW_TAPE, now);
+        } else if ((now - stepSince) >= TURN_MAX_MS) {
+            Motor_Stop();
+            if (right) {
+                // Back up again if the leading right sensor still sees tape
+                SetState(BOUNDARY_BACK_UP, now);
+            } else {
+                // Start a short, slow search if the turn times out with the right sensor clear
+                lastRecoveryAt = now;
+                recoverySearch = 1;
+                SetState(FIND_TAPE, now);
+            }
+        }
+    } else if (right) {
+        // Stop both motors if the leading right sensor detects boundary tape
+        Motor_Stop();
+    } else if (!left && !mid && state == FOLLOW_TAPE) {
+        // Stay in FOLLOW_TAPE until tape loss is confirmed
+        if (!lostTapePending) {
+            lostTapePending = 1;
+            lostTapeSince = now;
+        }
+        if ((now - lostTapeSince) < TAPE_LOSS_CONFIRM_MS) {
+            if (lastTrackLeft && !lastTrackMid) MoveAlong(SLOW_PWM, NORMAL_PWM);
+            else if (!lastTrackLeft && lastTrackMid) MoveAlong(NORMAL_PWM, SLOW_PWM);
+            else MoveAlong(NORMAL_PWM, NORMAL_PWM);
+        } else {
+            lostTapePending = 0;
+            recoverySearch = 1;
+            lastRecoveryAt = now;
+            SetState(FIND_TAPE, now);
+            MoveAlong(NORMAL_PWM, NORMAL_PWM);
+        }
+    } else if (left || mid) {
+        // Save the current tape readings and continue following the tape
+        lostTapePending = 0;
+        lastTrackLeft = left;
+        lastTrackMid = mid;
+        recoverySearch = 0;
+        reacquiringAfterTower = 0;
+        SetState(FOLLOW_TAPE, now);
+        if (left && mid) {
+            // Both sensors on tape: drive straight
+            MoveAlong(NORMAL_PWM, NORMAL_PWM);
+        } else if (left) {
+            // Left-only tape: slow left wheel
+            MoveAlong(SLOW_PWM, NORMAL_PWM);
+        } else {
+            // Middle-only tape: slow right wheel
+            MoveAlong(NORMAL_PWM, SLOW_PWM);
         }
     } else {
-        bannerLowSince = TIMER_INACTIVE;
-        if (towerTopEnabled && bannerArmed &&
-                towerCount < TOWER_TARGET_COUNT &&
-                !Bumper_IsPressed() && !Bumper_RearIsPressed()) {
-            // TOP is sampled by C; one positive detection is sufficient.
-            // Stop immediately so a short TOP pulse cannot be missed while
-            // waiting for unrelated tape sensors to become aligned.
-            bannerArmed = 0;
-            Motor_Stop();
-            Servo1_Open();
-            Servo2_Open();
-            ballReleased = 0;
-            lastTowerShotAt = now;
-            stepStart = now;
-            movement = SHOOT_AT_TOWER;
-            return;
-        }
-    }
-
-    // Following a boundary turn, move STRAIGHT toward the line rather than
-    // accelerating into blind FIND_TAPE or immediately turning again.
-    // RightBoundaryDetected() above still has priority at every sample.
-    if (boundaryForwardFind) {
-        unsigned char leadingLeft = onTape[drivingInReverse ? 3 : 0];
-        unsigned char leadingMiddle = onTape[drivingInReverse ? 4 : 1];
-        if (leadingLeft || leadingMiddle) {
-            // A real leading sensor now sees the line: switch to normal
-            // line following, without falsely recording a tape capture.
-            boundaryForwardFind = 0;
-            Set_TapeFound(1);
-        } else if (!TimePassed(now, BOUNDARY_FORWARD_FIND_MS)) {
-            // Equal wheel speeds keep the approach straight and controlled.
-            if (drivingInReverse) Motor_Reverse(SLOW_PWM);
-            else Motor_Forward(SLOW_PWM);
-            movement = FIND_TAPE;
-            return;
+        // Search for tape at normal or reduced speed after losing it
+        lostTapePending = 0;
+        SetState(FIND_TAPE, now);
+        if (recoverySearch && (now - lastRecoveryAt) < SEARCH_SLOW_MS) {
+            // Arc right during the short recovery search
+            MoveAlong(NORMAL_PWM, SLOW_PWM);
         } else {
-            // The line was not reached. Continue the existing bounded slow
-            // search instead of accelerating indefinitely without tape.
-            boundaryForwardFind = 0;
-            bumperSlowSearch = 1;
-            bumperSearchStart = now;
+            recoverySearch = 0;
+            MoveAlong(NORMAL_PWM, NORMAL_PWM);
         }
     }
 
-    // A bumper can leave all sensors off the tape. LineFollowing() would
-    // otherwise immediately command DRIVE_PWM (800) because Set_TapeFound(0)
-    // was applied at impact. Reacquire at low speed instead of driving
-    // indefinitely along the same blind escape trajectory.
-    if (bumperSlowSearch) {
-        unsigned char leadingLeft = onTape[drivingInReverse ? 3 : 0];
-        unsigned char leadingMiddle = onTape[drivingInReverse ? 4 : 1];
-        if (leadingLeft || leadingMiddle) {
-            // Normal tape tracking resumes as soon as the leading sensors
-            // actually detect the line; no false FOLLOW_TAPE transition.
-            bumperSlowSearch = 0;
-            Set_TapeFound(1);
-        } else {
-            // Alternate short, slow travel arcs with a pivot. The old
-            // timeout called Motor_Stop() forever while staying in FIND_TAPE.
-            // This keeps actively searching without going back to blind
-            // DRIVE_PWM (800) or repeating one endless straight trajectory.
-            // The boundary check above retains priority on every sample.
-            uint32_t elapsed = (uint32_t)(now - bumperSearchStart);
-            uint32_t phaseLength = LOST_TAPE_STRAIGHT_MS + BUMPER_SEARCH_PIVOT_MS;
-            uint32_t phase = elapsed % phaseLength;
-            unsigned char alternate = ((elapsed / phaseLength) & 1u) != 0u;
-            if (phase < LOST_TAPE_STRAIGHT_MS) {
-                // Use existing 400/600 PWM for a slow curved search.
-                // Swap wheel speeds on alternate sweeps to avoid repeatedly
-                // driving along precisely the same heading.
-                Motor_Direction(drivingInReverse ? REVERSE : FORWARD);
-                Motor_SetLeftSpeed(alternate ? SLOW_PWM : SNAIL_PWM);
-                Motor_SetRightSpeed(alternate ? SNAIL_PWM : SLOW_PWM);
-            } else {
-                // Change heading in place at SNAIL_PWM; this phase is
-                // limited to 550 ms and cannot leave the motors at zero.
-                if (alternate) Motor_TurnLeft(SNAIL_PWM);
-                else Motor_TurnRight(SNAIL_PWM);
-            }
-            movement = FIND_TAPE;
-            return;
-        }
-    }
-
-    // Switch to FIND_TAPE if the line is lost, keep following otherwise
-    movement = LineFollowing(onTape, drivingInReverse) ? FOLLOW_TAPE : FIND_TAPE;
+    Logger_Update(now, state, reverseDrive, fb, tape);
 }
 
-/* ES_CheckEvents.c, detects bumper presses and posts events */
+/* Queue navigation events from ES_Timers.c or InitNavigation() */
 uint8_t CheckNavigationEvents(void) {
-    static uint8_t bumperEventPending = 0u;
-    if (Bumper_NewPress()) {
-        bumperEventPending |= 1u;
-    }
-    if (Bumper_RearNewPress()) {
-        bumperEventPending |= 2u;
-    }
-    if (bumperEventPending) {
-        ES_Event event = {NAV_BUMPER_PRESSED, bumperEventPending};
-        if (PostNavigation(event)) {
-            bumperEventPending = 0u;
-            return 1u;
-        }
-    }
-    return 0u;
+    return 0;
 }
 
-/* ES_Framework.c, queues the startup event for Navigation */
-uint8_t InitNavigation(uint8_t priority) {
-    navigationPriority = priority;
+/* Post an event to the navigation service */
+uint8_t PostNavigation(ES_Event event) {
+    return ES_PostToService(priority, event);
+}
+
+/* Set service priority and queue ES_INIT */
+uint8_t InitNavigation(uint8_t p) {
+    priority = p;
 
     return PostNavigation((ES_Event) {
-        ES_INIT, 0u
+        ES_INIT, 0
     });
 }
 
-/* ES_Timers.c, sends timer events to Navigation queue */
-uint8_t PostNavigation(ES_Event event) {
-    return ES_PostToService(navigationPriority, event);
-}
-
-/* ES_Framework.c, handles startup, bumper events, and navigation updates */
+/* Initialize navigation on ES_INIT and update it every 10 ms */
 ES_Event RunNavigation(ES_Event event) {
-
-    // Initialize the 10 ms navigation timer
     if (event.EventType == ES_INIT) {
-        movement = FIND_TAPE;
-        drivingInReverse = 0;
-        boundaryTravelWasReverse = 0;
-        boundaryWideContact = 0;
-        tapeEverTracked = 0;
-        tapeTrackSamples = 0;
-        boundaryGentleRecovery = 0;
-        boundaryClearSamples = 0;
-        boundaryForwardFind = 0;
-        previousTurnCompleted = 0;
-        lastBoundaryTurnExit = 0;
-        boundaryEscapeStoppedByRearTape = 0;
-        Set_TapeFound(0);
-        towerCount = 0;
-        lastTowerShotAt = 0;
-        bannerArmed = 1;
-        ballReleased = 0;
-        towerTopEnabled = 0;
-        bumperSlowSearch = 0;
-        bumperSearchStart = 0;
-        towerAllClearSince = 0;
-        towerAllClearActive = 0;
-        lostTapeSince = 0;
-        lostTapeActive = 0;
-        towerSkipEvent = 0;
-        stepStart = ES_Timer_GetTime();
-        bannerLowSince = TIMER_INACTIVE;
-        ES_Timer_InitTimer(NAV_TIMER, SAMPLE_MS);
-
-        // Handle bumper press event
-    } else if (event.EventType == NAV_BUMPER_PRESSED) {
-        unsigned char rearHit = (event.EventParam & 2) != 0;
-        unsigned char frontHit = event.EventParam == 0 ||
-                (event.EventParam & 1) != 0;
-        uint32_t now = ES_Timer_GetTime();
-        // A bumper edge is processed directly by normal recovery.
-        if (movement == FIND_OPPONENT) {
-            if (Opponent_IsBackingOff()) {
-                if (rearHit) {
-                    // While reversing, only the rear bumper can stop an opponent escape.
-                    Motor_Stop();
-                    Servo2_Close();
-                    movement = DONE;
-                }
-            } else if (Opponent_IsApproaching() && frontHit) {
-                // A front contact starts opponent backoff only during forward approach.
-                Opponent_OnBumperPress(now);
-            }
-        } else if (movement == BUMPED) {
-            // A new bumper press in the escape direction forces a reversal.
-            if ((drivingInReverse && rearHit) ||
-                    (!drivingInReverse && frontHit)) {
-                drivingInReverse = !drivingInReverse;
-                bumperEscapeStartedAt = now;
-                StartBumperEscape(now, drivingInReverse);
-            }
-        } else if (movement == BOUNDARY_BACK_UP) {
-            if ((boundaryTravelWasReverse && frontHit) ||
-                    (!boundaryTravelWasReverse && rearHit)) {
-                drivingInReverse = boundaryTravelWasReverse;
-                movement = BUMPED;
-                Set_TapeFound(0);
-                bumperEscapeStartedAt = now;
-                StartBumperEscape(now, drivingInReverse);
-            }
-        } else if (movement != DONE && movement != BOUNDARY_TURN &&
-                ((frontHit && !drivingInReverse) ||
-                (rearHit && drivingInReverse))) {
-            // Normal bumper recovery.
-            // Ignore the opposite bumper, including during BUMPED recovery.
-            unsigned int boundaryReadings[6];
-            unsigned char boundaryTape[6];
-            if (TapeSensor_ReadValues(boundaryReadings) != SUCCESS ||
-                    TapeSensor_CheckTape(boundaryReadings, boundaryTape) != SUCCESS) {
-                Motor_Stop();
-            } else if (RightBoundaryDetected(boundaryTape, drivingInReverse)) {
-                StartBoundaryRecovery(now, boundaryTape);
-            } else {
-                Servo2_Close();
-                ballReleased = 0;
-                // The bumper in the travel direction reverses the next escape.
-                drivingInReverse = rearHit ? 0 : 1;
-                previousTurnCompleted = 0;
-                lastBoundaryTurnExit = 0;
-                Set_TapeFound(0);
-                // Bumper recovery must NOT erase tower shots already made.
-                // Resetting towerCount here kept the robot searching for towers
-                // again instead of preserving progress toward the opponent.
-                bannerArmed = 0;
-                bannerLowSince = TIMER_INACTIVE;
-                lastTowerShotAt = now;
-                movement = BUMPED;
-                boundaryForwardFind = 0;
-                // A fresh bumper event starts a fresh bounded recovery search.
-                bumperSlowSearch = 0;
-                lostTapeActive = 0;
-                bumperEscapeStartedAt = now;
-                StartBumperEscape(now, drivingInReverse);
-            }
+        if (ENABLE_BUMPER) {
+            FRONT_BUMPER_L_TRIS = 1;
+            FRONT_BUMPER_R_TRIS = 1;
         }
-
-        // Update navigation every 10 ms and restart the timer
-    } else if (event.EventType == ES_TIMEOUT &&
-            event.EventParam == NAV_TIMER) {
-        uint32_t now = ES_Timer_GetTime();
-        // Process the regular navigation tick; bumper and boundary recovery remain active.
-        UpdateNavigation(now);
-        ES_Timer_InitTimer(NAV_TIMER, SAMPLE_MS);
+        reverseDrive = 0;
+        bumperWasPressed = FrontBumper(); // Save the startup bumper state to detect new presses
+        state = FIND_TAPE;
+        reacquiringAfterTower = 0;
+        clearSamples = 0;
+        recoverySearch = 0;
+        lostTapePending = 0;
+        lastTrackLeft = 0;
+        lastTrackMid = 1;
+        fbRetreatForOpponent = 0;
+        lastRecoveryAt = 0;
+        lastTurnExitAt = 0;
+        recentlyTurned = 0;
+        stepSince = ES_Timer_GetTime();
+        if (ENABLE_BUMPER || ENABLE_TOP_SENSOR) Servo_Init();
+        if (ENABLE_BUMPER) Opponent_Init();
+        if (ENABLE_TOP_SENSOR) Tower_Init();
+        Logger_Init();
+        // Reset ON/OFF launch state
+        runWasEnabled = 0;
+        ES_Timer_InitTimer(NAV_TIMER, TICK_MS);
+    } else if (event.EventType == ES_TIMEOUT && event.EventParam == NAV_TIMER) {
+        Tick(ES_Timer_GetTime());
+        ES_Timer_InitTimer(NAV_TIMER, TICK_MS);
     }
 
-    /* No additional events to process */
     return (ES_Event) {
         ES_NO_EVENT, 0
     };

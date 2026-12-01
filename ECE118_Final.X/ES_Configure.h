@@ -1,14 +1,21 @@
 #ifndef ES_CONFIGURE_H
 #define ES_CONFIGURE_H
 
+#define ENABLE_FRONT_SENSORS  1  // Enable FL, FM, FR tape sensors for line following
+#define ENABLE_BACK_SENSORS   1  // Enable RL, RM, RR tape sensors for line following
+#define ENABLE_TOP_SENSOR     1  // Enable TOP sensor for banner detection and shooting
+#define TOP_DETECTED_LEVEL     0  // Raw TOP pin level when the sensor sees a banner
+#define ENABLE_FORWARD_SENSOR 1  /* 1: Search 45 degrees left, then 90 degrees right for opponent
+                                    0: Skip opponent search and shoot after FB retreat */
+#define ENABLE_BUMPER         1  // Enable front bumper (FB) detection
+
 typedef enum {
-    ES_NO_EVENT,        // ES_Queue.c, queue is empty
-    ES_ERROR,           // ES_Framework.c, service error
-    ES_INIT,            // Navigation.c, start the first timer
-    ES_TIMEOUT,         // ES_Timers.c, timer expires
-    ES_TIMERACTIVE,     // ES_Timers.c, timer starts
-    ES_TIMERSTOPPED,    // ES_Timers.c, timer stops
-    NAV_BUMPER_PRESSED  // Navigation.c, start bumper recovery
+    ES_NO_EVENT,    // ES_Queue.c, queue is empty
+    ES_ERROR,       // ES_Framework.c, service error
+    ES_INIT,        // Navigation.c, start the first timer
+    ES_TIMEOUT,     // ES_Timers.c, timer expires
+    ES_TIMERACTIVE, // ES_Timers.c, timer starts
+    ES_TIMERSTOPPED // ES_Timers.c, timer stops
 } ES_EventTyp_t;
 
 // Register Navigation as the only service
@@ -20,7 +27,6 @@ typedef enum {
 
 // Timer slots used by Navigation
 #define NAV_TIMER         0              // Navigation.c, schedule the next 10 ms update
-#define STEP_TIMER        1              // Navigation.c, time the current maneuver
 #define TIMER0_RESP_FUNC  PostNavigation // ES_Timers.c, send slot 0 events to Navigation
 #define TIMER1_RESP_FUNC  PostNavigation // ES_Timers.c, send slot 1 events to Navigation
 

@@ -6,12 +6,27 @@ No navigation logic or movement sequence is implemented in Python.
 """
 from __future__ import annotations
 
-import argparse
 import ctypes
 import math
 import sys
 import time
 from pathlib import Path
+
+
+# Simulator configuration. These values are fixed for the current test setup.
+# The angle-test runner calls main(start_pose=...) directly.
+SIMULATION_DURATION_S = 120.0
+MOTOR_RPM_AT_FULL_PWM = 100.0
+LEFT_MOTOR_SIGN = 1
+RIGHT_MOTOR_SIGN = 1
+TAPE_DARK_PIXEL_THRESHOLD = 110.0
+TAPE_MIN_DARK_FRACTION = 0.15
+BANNER_WHITE_MIN = 180
+BANNER_MIN_WHITE_FRACTION = 0.05
+BUMPER_FORCE_THRESHOLD_N = 1.0
+BUMPER_CONFIRMATION_MS = 30.0
+# Diagnostics only: higher frequency while escaping the boundary.
+BOUNDARY_LOG_INTERVAL_S = 0.10
 
 
 # Assign a consistent terminal color to each navigation state.
@@ -20,6 +35,9 @@ STATE_COLORS = {
     'FOLLOW_TAPE': '32',        # Green
     'BUMPED': '91',             # Bright red
     'SHOOT_AT_TOWER': '35',     # Magenta
+    'OPP_SHOT': '95',
+    'TOWER_SHOT': '96',
+    'DONE': '92',
     'FIND_OPPONENT': '34',      # Blue
     'OPP_SEARCH': '94',         # Bright blue
     'OPP_APPROACH': '92',       # Bright green
@@ -32,8 +50,8 @@ STATE_COLORS = {
     'COLLISION_BACKOFF': '93',  # Bright yellow
     'SHOOT_AT_OPPONENT': '96',  # Bright cyan
     'DONE': '37',               # White
-    'BOUNDARY_BACK_UP': '93',   # Bright yellow: emergency escape
-    'BOUNDARY_TURN': '91',# Bright red: turn away from the boundary
+    'BOUNDARY_BACK_UP': '91',   # Bright red: emergency escape
+    'BOUNDARY_TURN': '93',      # Bright yellow: turn away from the boundary
     'BACK_UP': '93',            # Bright yellow
     'GO_RIGHT': '94',           # Bright blue
     'GO_FORWARD': '92',         # Bright green
@@ -78,6 +96,14 @@ def colored_state(state):
 STATE_COLOR_ENABLED = False
 
 
+def colored_pwm(left_pwm, right_pwm):
+    """Highlight PWM commands in bright magenta without modifying motor output."""
+    value = f'PWM L/R={left_pwm:+d}/{right_pwm:+d}'
+    if not STATE_COLOR_ENABLED:
+        return value
+    return f'\x1b[95m{value}\x1b[0m'
+
+
 def get_remote_client():
     """Load the CoppeliaSim ZeroMQ API client."""
     try:
@@ -87,24 +113,39 @@ def get_remote_client():
     return RemoteAPIClient()
 
 
-def get_binary_sensor(sim, sensor, threshold, detected_when_dark):
-    """Convert a vision sensor's average RGB brightness into one digital input.
+def classify_tape_image(image, threshold, min_dark_fraction):
+    """Classify a tape camera frame by dark-pixel coverage, not mean RGB.
 
-    Black tape is expected to be darker than the white floor.
-    The banner uses the opposite polarity by default (bright patch = 1).
-    These are *camera approximations*, not physically accurate IR reflectance.
+    A partially visible black line must count as tape even while most of the
+    sensor image is white. The RGB threshold selects dark pixels; the coverage
+    threshold decides whether the digital sensor reports tape. This is a
+    simulator camera approximation, not an exact IR reflectance measurement.
     """
+    if not image or len(image) % 3:
+        raise ValueError('Invalid RGB888 image length')
+    # Loop once over RGB triples for both the diagnostic mean and coverage.
+    total = 0
+    dark_count = 0
+    cutoff = threshold * 3.0
+    for index in range(0, len(image), 3):
+        rgb_sum = image[index] + image[index + 1] + image[index + 2]
+        total += rgb_sum
+        if rgb_sum < cutoff:
+            dark_count += 1
+    pixel_count = len(image) // 3
+    mean_brightness = total / len(image)
+    dark_fraction = dark_count / pixel_count
+    return int(dark_fraction >= min_dark_fraction), mean_brightness, dark_fraction
+
+
+def get_binary_sensor(sim, sensor, threshold, min_dark_fraction):
+    """Read one tape camera and classify any sufficiently visible black line."""
     image, resolution = sim.getVisionSensorImg(sensor)
     if not image:
         raise RuntimeError('Vision sensor returned no image; check scene/sensor settings')
-    # Sampling RGB data directly avoids adding NumPy/Pillow dependencies.
-    # Bytes are RGB888: three values per pixel.
     if len(image) != int(resolution[0]) * int(resolution[1]) * 3:
         raise RuntimeError('Unexpected vision sensor image length or resolution')
-    mean_brightness = sum(image) / len(image)
-    detected = mean_brightness < threshold if detected_when_dark else mean_brightness > threshold
-    return int(detected), mean_brightness
-
+    return classify_tape_image(image, threshold, min_dark_fraction)
 
 
 def get_white_banner_sensor(sim, sensor, rgb_min, min_fraction):
@@ -137,7 +178,6 @@ def get_white_banner_sensor(sim, sensor, rgb_min, min_fraction):
     return detected, mean_brightness, white_fraction
 
 
-
 def optional_proximity_sensor(sim, path):
     """Look up an optional opponent or bumper proximity sensor."""
     try:
@@ -152,6 +192,29 @@ def bumper_pressed(sim, handle, threshold):
     if result <= 0 or not force:
         return 0
     return int(math.sqrt(sum(component * component for component in force)) >= threshold)
+
+
+class BumperDebouncer:
+    """Confirm force contact across simulation time, rejecting one-step impulses.
+
+    Delays only the rising edge; releases immediately so an escape is not
+    held by an old contact. Each bumper has its own independent filter.
+    """
+    def __init__(self, confirm_seconds):
+        self.confirm_seconds = confirm_seconds
+        self.since = None
+        self.pressed = 0
+
+    def update(self, raw_pressed, now):
+        if not raw_pressed:
+            self.since = None
+            self.pressed = 0
+        elif not self.pressed:
+            if self.since is None or now < self.since:
+                self.since = now
+            if now - self.since + 1e-9 >= self.confirm_seconds:
+                self.pressed = 1
+        return self.pressed
 
 
 def proximity_detected(sim, handle):
@@ -198,31 +261,33 @@ def space_pressed():
     return pressed
 
 
+def robot_and_wheel_angles(sim, robot, left_motor, right_motor):
+    """Read actual orientation and wheel-joint positions (degrees).
+
+    YAW is the robot heading in world coordinates; wheel angles are shaft
+    positions, NOT steering angles or PWM. Joint angles may wrap at +/-180 deg.
+    This readout is diagnostic and never changes motor commands.
+    """
+    yaw_deg = math.degrees(sim.getObjectOrientation(robot, -1)[2])
+    left_deg = math.degrees(sim.getJointPosition(left_motor))
+    right_deg = math.degrees(sim.getJointPosition(right_motor))
+    return yaw_deg, left_deg, right_deg
+
+
+def angle_log(sim, robot, left_motor, right_motor, now, bits, state, prefix, pwm_left, pwm_right):
+    """Include robot yaw, both wheel angles and tape bits in one timestamped log."""
+    yaw, left, right = robot_and_wheel_angles(sim, robot, left_motor, right_motor)
+    tape = ''.join(str(bit) for bit in bits[:6])
+    print(f't={now:6.2f}s  {prefix} YAW={yaw:+7.1f}deg'
+          f'  WHEEL_DEG L/R={left:+7.1f}/{right:+7.1f}'
+          f'  TAPE[FL FM FR | RL RM RR]={tape[:3]}|{tape[3:]}'
+          f'  STATE={colored_state(state)}'
+          f'  {colored_pwm(pwm_left, pwm_right)}', flush=True)
+
+
 def main(start_pose=None, verbose=True):
     global STATE_COLOR_ENABLED
     STATE_COLOR_ENABLED = enable_state_colors()
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--seconds', type=float, default=120.0, help='Simulation duration')
-    parser.add_argument('--rpm-full', type=float, default=100.0,
-                        help='Wheel RPM corresponding to a PWM of 1000')
-    parser.add_argument('--left-sign', type=int, choices=(-1, 1), default=1)
-    parser.add_argument('--right-sign', type=int, choices=(-1, 1), default=1)
-    parser.add_argument('--tape-threshold', type=float, default=110.0,
-                        help='Mean RGB threshold for dark tape (calibrate for your scene)')
-    parser.add_argument('--banner-white-min', type=int, default=180,
-                        help='Minimum value in each RGB channel for white')
-    parser.add_argument('--banner-min-fraction', type=float, default=0.05,
-                        help='Minimum fraction of white pixels in Top camera')
-    parser.add_argument('--bumper-force-threshold', type=float, default=1.0,
-                        help='Force in newtons required to press either bumper')
-    args = parser.parse_args([] if start_pose is not None else None)
-    if not math.isfinite(args.bumper_force_threshold) or args.bumper_force_threshold <= 0:
-        parser.error('--bumper-force-threshold must be a positive finite number')
-    if not 0 <= args.banner_white_min <= 255:
-        parser.error('--banner-white-min must be 0..255')
-    if not 0 < args.banner_min_fraction <= 1:
-        parser.error('--banner-min-fraction must be (0,1]')
-
     # Link the Python transport to the compiled, original C navigation.
     lib = Path(__file__).resolve().parent / (
         'sim_robot.dll' if sys.platform == 'win32' else 'libsim_robot.so'
@@ -234,12 +299,16 @@ def main(start_pose=None, verbose=True):
     dll.SimHost_Init.restype = None
     dll.SimHost_SetSensors.argtypes = [ctypes.c_ubyte] * 7
     dll.SimHost_SetSensors.restype = None
+    dll.SimHost_SetHeadingTenths.argtypes = [ctypes.c_int]
+    dll.SimHost_SetHeadingTenths.restype = None
     dll.SimHost_SetOpponentDetected.argtypes = [ctypes.c_ubyte]
     dll.SimHost_SetOpponentDetected.restype = None
+    dll.SimHost_GetShotsCompleted.argtypes = []
+    dll.SimHost_GetShotsCompleted.restype = ctypes.c_ubyte
+    dll.SimHost_GetTowerShotsCompleted.argtypes = []
+    dll.SimHost_GetTowerShotsCompleted.restype = ctypes.c_int
     dll.SimHost_SetBumperPressed.argtypes = [ctypes.c_ubyte]
     dll.SimHost_SetBumperPressed.restype = None
-    dll.SimHost_SetRearBumperPressed.argtypes = [ctypes.c_ubyte]
-    dll.SimHost_SetRearBumperPressed.restype = None
     dll.SimHost_Step.argtypes = [ctypes.c_double]
     dll.SimHost_Step.restype = None
     dll.SimHost_GetMotors.argtypes = [ctypes.POINTER(ctypes.c_int)] * 2
@@ -250,8 +319,6 @@ def main(start_pose=None, verbose=True):
     # Read-only C state diagnostics. Python never decides robot movement.
     dll.SimHost_IsDrivingInReverse.argtypes = []
     dll.SimHost_IsDrivingInReverse.restype = ctypes.c_ubyte
-    dll.SimHost_EscapeStoppedByRearTape.argtypes = []
-    dll.SimHost_EscapeStoppedByRearTape.restype = ctypes.c_ubyte
 
     client = get_remote_client()
     sim = client.require('sim')
@@ -272,42 +339,31 @@ def main(start_pose=None, verbose=True):
     # 'Top' is the actual banner vision sensor name in Robot.simscene.xml.
     BANNER = sim.getObject('/Robot/TapeSensors/Top')
 
-    # Forward is a proximity sensor; the bumper is a physical Force Sensor.
-    OPPONENT_DETECTOR = optional_proximity_sensor(sim, '/Robot/TapeSensors/Forward')
+    # Only the physical front bumper is used by this minimal navigator.
+    FRONT_RAY = optional_proximity_sensor(sim, '/Robot/TapeSensors/Forward')
+    if FRONT_RAY is None:
+        raise SystemExit('Missing forward opponent sensor /Robot/TapeSensors/Forward')
     FRONT_BUMPER = optional_proximity_sensor(sim, '/Robot/FrontBumperForce')
-    REAR_BUMPER = optional_proximity_sensor(sim, '/Robot/RearBumperForce')
-    if REAR_BUMPER is None:
-        raise SystemExit('Missing /Robot/RearBumperForce. Open the updated scene.')
-    if sim.getObjectType(REAR_BUMPER) != sim.object_forcesensor_type:
-        raise SystemExit('Robot/RearBumperForce exists but is not a Force Sensor.')
-
-    if OPPONENT_DETECTOR is not None and sim.getObjectType(OPPONENT_DETECTOR) != sim.object_proximitysensor_type:
-        raise SystemExit('Robot/TapeSensors/Forward exists but is not a Proximity Sensor. '
-                         'Change Forward to a Ray Proximity Sensor or provide a vision classifier.')
     if FRONT_BUMPER is not None and sim.getObjectType(FRONT_BUMPER) != sim.object_forcesensor_type:
         raise SystemExit('Robot/FrontBumperForce exists but is not a Force Sensor.')
 
     if sim.getSimulationState() != sim.simulation_stopped:
         raise SystemExit('Stop the scene simulation before starting bridge.py')
 
-    print('Connected: LeftMotor, RightMotor, six tape sensors, Top (white RGB banner)')
-    print('Forward:', 'connected' if OPPONENT_DETECTOR is not None else 'MISSING (OPP=N/A)')
-    print('FrontBumperForce:', f'connected (threshold={args.bumper_force_threshold:g} N)'
-          if FRONT_BUMPER is not None else 'MISSING (BUMPER=N/A)')
-    print('RearBumperForce:', f'connected (threshold={args.bumper_force_threshold:g} N)')
-    print('Controls: SPACE = pause/resume, Ctrl+C = exit (Windows terminal).')
     client.setStepping(True)
     left_pwm, right_pwm = ctypes.c_int(), ctypes.c_int()
     previous_log_bucket = -1
+    previous_boundary_log_bucket = -1
     previous_state = None
+    previous_shots = 0
+    previous_tower_shots = 0
     previous_bumper = None
-    previous_rear_bumper = None
-    previous_opponent = None
+    front_bumper_filter = BumperDebouncer(BUMPER_CONFIRMATION_MS / 1000.0)
     paused = False
     dll.SimHost_Init()
+    robot = sim.getObject('/Robot')
     if start_pose is not None:
         x, y, angle = start_pose
-        robot = sim.getObject('/Robot')
         position = sim.getObjectPosition(robot, -1)
         sim.setObjectPosition(robot, -1, [float(x), float(y), position[2]])
         orientation = sim.getObjectOrientation(robot, -1)
@@ -316,7 +372,7 @@ def main(start_pose=None, verbose=True):
     result = {'done': False, 'state': 'UNKNOWN', 'time': 0.0}
     sim.startSimulation()
     try:
-        while float(sim.getSimulationTime()) < args.seconds:
+        while float(sim.getSimulationTime()) < SIMULATION_DURATION_S:
             # In stepping mode, CoppeliaSim advances ONLY when client.step()
             # is called. Skipping that call freezes physics, simulation time,
             # motor movement, and the C navigation clock without resetting PWM.
@@ -330,60 +386,69 @@ def main(start_pose=None, verbose=True):
             now = float(sim.getSimulationTime())
 
             # Read all seven sensors BEFORE running the C navigation tick.
-            # This order matches TapeSensor_ReadValues() in your C project.
+            # The order matches the FL/FM/FR and RL/RM/RR pin groups.
             readings = [
-                get_binary_sensor(sim, FRONT_LEFT, args.tape_threshold, True),
-                get_binary_sensor(sim, FRONT_MIDDLE, args.tape_threshold, True),
-                get_binary_sensor(sim, FRONT_RIGHT, args.tape_threshold, True),
-                get_binary_sensor(sim, REAR_LEFT, args.tape_threshold, True),
-                get_binary_sensor(sim, REAR_MIDDLE, args.tape_threshold, True),
-                get_binary_sensor(sim, REAR_RIGHT, args.tape_threshold, True),
+                get_binary_sensor(sim, FRONT_LEFT, TAPE_DARK_PIXEL_THRESHOLD, TAPE_MIN_DARK_FRACTION),
+                get_binary_sensor(sim, FRONT_MIDDLE, TAPE_DARK_PIXEL_THRESHOLD, TAPE_MIN_DARK_FRACTION),
+                get_binary_sensor(sim, FRONT_RIGHT, TAPE_DARK_PIXEL_THRESHOLD, TAPE_MIN_DARK_FRACTION),
+                get_binary_sensor(sim, REAR_LEFT, TAPE_DARK_PIXEL_THRESHOLD, TAPE_MIN_DARK_FRACTION),
+                get_binary_sensor(sim, REAR_MIDDLE, TAPE_DARK_PIXEL_THRESHOLD, TAPE_MIN_DARK_FRACTION),
+                get_binary_sensor(sim, REAR_RIGHT, TAPE_DARK_PIXEL_THRESHOLD, TAPE_MIN_DARK_FRACTION),
             ]
             banner_bit, banner_brightness, banner_white_fraction = get_white_banner_sensor(
-                sim, BANNER, args.banner_white_min, args.banner_min_fraction)
-            bits = [v for v, brightness in readings] + [banner_bit]
+                sim, BANNER, BANNER_WHITE_MIN, BANNER_MIN_WHITE_FRACTION)
+            bits = [item[0] for item in readings] + [banner_bit]
             dll.SimHost_SetSensors(*bits)
-            # Forward indicates an Opponent object only; decisions stay in C.
-            opp = proximity_detected(sim, OPPONENT_DETECTOR) if OPPONENT_DETECTOR is not None else 0
-            bumper = bumper_pressed(sim, FRONT_BUMPER, args.bumper_force_threshold) if FRONT_BUMPER is not None else 0
-            rear_bumper = bumper_pressed(sim, REAR_BUMPER, args.bumper_force_threshold)
-            if previous_rear_bumper is not None and rear_bumper != previous_rear_bumper:
-                print(f't={now:6.2f}s  REAR_BUMPER {previous_rear_bumper} -> {rear_bumper}', flush=True)
-            previous_rear_bumper = rear_bumper
-            # Print sensor transitions immediately, even between periodic log lines.
-            if FRONT_BUMPER is not None and previous_bumper is not None and bumper != previous_bumper:
-                print(f't={now:6.2f}s  BUMPER {previous_bumper} -> {bumper}', flush=True)
-            if OPPONENT_DETECTOR is not None and previous_opponent is not None and opp != previous_opponent:
-                print(f't={now:6.2f}s  OPP {previous_opponent} -> {opp}', flush=True)
+            # One front-bumper input only. Debounced before passing to PIC32 C logic.
+            raw_bumper = bumper_pressed(sim, FRONT_BUMPER, BUMPER_FORCE_THRESHOLD_N) if FRONT_BUMPER is not None else 0
+            bumper = front_bumper_filter.update(raw_bumper, now)
+            if previous_bumper is not None and bumper != previous_bumper:
+                print(f't={now:6.2f}s  FRONT_BUMPER {previous_bumper} -> {bumper}', flush=True)
             previous_bumper = bumper
-            previous_opponent = opp
-            dll.SimHost_SetOpponentDetected(opp)
             dll.SimHost_SetBumperPressed(bumper)
-            dll.SimHost_SetRearBumperPressed(rear_bumper)
-            dll.SimHost_Step(now)  # Executes Navigation.c (motor steering is handled by Linefollowing.c).
+            opponent_bit = proximity_detected(sim, FRONT_RAY)
+            dll.SimHost_SetOpponentDetected(opponent_bit)
+            # Pass actual CoppeliaSim yaw to stop a full 360-degree scan.
+            yaw_deg = math.degrees(sim.getObjectOrientation(robot, -1)[2])
+            dll.SimHost_SetHeadingTenths(round(yaw_deg * 10))
+            dll.SimHost_Step(now)  # Navigation.c controls all motor decisions.
             dll.SimHost_GetMotors(ctypes.byref(left_pwm), ctypes.byref(right_pwm))
             # Observe C state after the navigation tick; no control decisions in Python.
             state = dll.SimHost_GetStateName().decode('ascii')
+            if state == 'OPP_SEARCH' and previous_state != state:
+                print(f't={now:6.2f}s  FORWARD BEAM ACTIVE; DETECTED={opponent_bit}', flush=True)
+            if state == 'OPP_APPROACH' and previous_state != state:
+                print(f't={now:6.2f}s  OPPONENT DETECTED - APPROACH UNTIL FB', flush=True)
+            if state == 'OPP_SHOT' and previous_state != state:
+                print(f't={now:6.2f}s  OPPONENT TWO-SHOT FEEDER STARTED', flush=True)
+            tower_shots = int(dll.SimHost_GetTowerShotsCompleted())
+            if tower_shots != previous_tower_shots:
+                print(f't={now:6.2f}s  TOWER SHOT {tower_shots}/2 FEED CYCLE COMPLETE', flush=True)
+                previous_tower_shots = tower_shots
+            shots = int(dll.SimHost_GetShotsCompleted())
+            if shots != previous_shots:
+                print(f't={now:6.2f}s  OPPONENT SHOT {shots}/2 FEED CYCLE COMPLETE', flush=True)
+                previous_shots = shots
             result.update(state=state, time=now)
             if state != previous_state:
                 print(f't={now:6.2f}s  STATE {colored_state(previous_state or "START")} -> {colored_state(state)}', flush=True)
+                angle_log(sim, robot, LEFT_MOTOR, RIGHT_MOTOR, now, bits, state, 'TRANSITION', left_pwm.value, right_pwm.value)
                 # Capture the exact 10 ms sensor snapshot at an emergency
                 # transition, not only the periodic 500 ms status report.
                 if state in ('BOUNDARY_BACK_UP', 'BOUNDARY_TURN'):
                     reverse = bool(dll.SimHost_IsDrivingInReverse())
                     leading = bits[3:6] if reverse else bits[0:3]
-                    escape_rear = bool(dll.SimHost_EscapeStoppedByRearTape())
                     print(f't={now:6.2f}s  BOUNDARY DETAIL'
                           f'  DIR={"REVERSE" if reverse else "FORWARD"}'
                           f'  FL/FM/FR={bits[0:3]}  RL/RM/RR={bits[3:6]}'
                           f'  LEADING={leading}'
-                          f'  ESCAPE_REAR_HIT={int(escape_rear)}', flush=True)
+                          f'  FB={bumper}', flush=True)
                 previous_state = state
 
             # PWM -> joint angular speed. This is transport mapping, NOT navigation.
-            radians_per_sec_full = args.rpm_full * 2.0 * math.pi / 60.0
-            left_speed = args.left_sign * (left_pwm.value / 1000.0) * radians_per_sec_full
-            right_speed = args.right_sign * (right_pwm.value / 1000.0) * radians_per_sec_full
+            radians_per_sec_full = MOTOR_RPM_AT_FULL_PWM * 2.0 * math.pi / 60.0
+            left_speed = LEFT_MOTOR_SIGN * (left_pwm.value / 1000.0) * radians_per_sec_full
+            right_speed = RIGHT_MOTOR_SIGN * (right_pwm.value / 1000.0) * radians_per_sec_full
             sim.setJointTargetVelocity(LEFT_MOTOR, left_speed)
             sim.setJointTargetVelocity(RIGHT_MOTOR, right_speed)
 
@@ -393,17 +458,25 @@ def main(start_pose=None, verbose=True):
                 print(f't={now:6.2f}s  GAME OVER - DONE. Motors stopped; ending simulation.', flush=True)
                 break
 
-            # Print both raw brightness and digital readings for calibration.
+            # Print detailed boundary motion every 100 ms of simulation time.
+            # A faster diagnostic log helps distinguish a real turn from an
+            # unnecessary backup, without changing C state transitions.
+            if state in ('BOUNDARY_TURN', 'BOUNDARY_BACK_UP'):
+                boundary_bucket = int((now + 1e-6) / BOUNDARY_LOG_INTERVAL_S)
+                if boundary_bucket != previous_boundary_log_bucket:
+                    angle_log(sim, robot, LEFT_MOTOR, RIGHT_MOTOR, now, bits, state, 'BOUNDARY ANGLES', left_pwm.value, right_pwm.value)
+                    previous_boundary_log_bucket = boundary_bucket
+            else:
+                previous_boundary_log_bucket = -1
+
+            # Print a compact periodic status using digital sensor readings.
             bucket = int(now * 2.0)
             if bucket != previous_log_bucket:
-                avg = [round(b, 1) for bit, b in readings]
-                print(f't={now:6.2f}s  sensors FL FM FR RL RM RR TOP={bits}'
-                      f'  brightness={avg}'
-                      f'  OPP={opp if OPPONENT_DETECTOR is not None else "N/A"}'
-                      f'  BUMPER={bumper if FRONT_BUMPER is not None else "N/A"}'
-                      f'  REAR_BUMPER={rear_bumper}'
+                print(f't={now:6.2f}s  SENSORS FL/FM/FR/RL/RM/RR/TOP={bits}'
+                      f'  FB={bumper if FRONT_BUMPER is not None else "N/A"}'
                       f'  STATE={colored_state(state)}'
-                      f'  C PWM L/R={left_pwm.value:+d}/{right_pwm.value:+d}')
+                      f'  {colored_pwm(left_pwm.value, right_pwm.value)}')
+                angle_log(sim, robot, LEFT_MOTOR, RIGHT_MOTOR, now, bits, state, 'POSE', left_pwm.value, right_pwm.value)
                 previous_log_bucket = bucket
 
             client.step()

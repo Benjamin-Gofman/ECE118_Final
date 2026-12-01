@@ -1,220 +1,194 @@
-/*
- * ECE118 simulator adapter: CoppeliaSim IO <-> original C project.
- *
- * Navigation.c, Linefollowing.c and TapeSensor.c are compiled with the same navigation logic.
- * Python provides seven digital sensor inputs and reads signed motor PWM.
- * No navigation decisions, turn scripts, or tape logic live in this file.
- *
- * Hardware-only dependencies (PWM, servo, bumper, flywheel and ES scheduler)
- * are replaced by minimal simulator backends. These are NOT full hardware models.
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+/* CoppeliaSim bridge for the SAME Navigation.c and TapeSensor.c as the PIC32.
+ * This adapter supplies virtual pins, motors, timer and UART no-ops.
+ * It contains no steering or boundary decisions.
  */
 #include <stdint.h>
-#include <stddef.h>
+#include "Navigation.h"
+#include "ES_Configure.h"
 #include "Motor.h"
 #include "TapeSensor.h"
-#include "Bumper.h"
-#include "Servo.h"
+#include "Logger.h"
 #include "Opponent.h"
-#include "Flywheel.h"
-#include "Navigation.h"
+#include "Tower.h"
+#include "Servo.h"
 #include "ES_Framework.h"
-
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
 #else
 #define EXPORT __attribute__((visibility("default")))
 #endif
 
-/* Original TapeSensor.c reads these seven simulated PIC32 input pins. */
 unsigned char sim_tape_pins[7] = {0};
 unsigned char sim_tape_tris[7] = {0};
-
-static unsigned int pwm_left = 0, pwm_right = 0;
-static unsigned char dir_left = FORWARD, dir_right = FORWARD;
-unsigned char sim_opponent_detected = 0;
-unsigned char sim_opponent_tris = 0;
-/* Active-low PIC32 bumper inputs, shared by both simulated bumper pins. */
 unsigned char sim_bumper_input = 1;
+unsigned char sim_bumper_left_tris = 1;
+unsigned char sim_bumper_right_tris = 1;
 unsigned char sim_rear_bumper_input = 1;
-unsigned char sim_rear_bumper_tris = 0;
-unsigned char sim_bumper_left_tris = 0;
-unsigned char sim_bumper_right_tris = 0;
-static uint32_t sim_clock_ms = 0;
-static uint32_t next_nav_timer_ms = 0;
-static unsigned char timer_active = 0;
+unsigned char sim_rear_bumper_tris = 1;
+unsigned char sim_opponent_detected = 0;
+unsigned char sim_opponent_tris = 1;
+static int pwm_left, pwm_right;
+static int dir_left = FORWARD, dir_right = FORWARD;
+static uint32_t sim_clock_ms, next_nav_timer_ms;
+static int timer_active;
+static RobotState displayed_state = FIND_TAPE;
+static int displayed_reverse = 0;
 
-/* Preserve Motor.h's real API while storing PWM instead of calling hardware. */
+/* Match Motor.h's hardware API; values are commanded PWM, not encoder RPM. */
+/* Reset simulated motor PWM and directions. */
 void Motor_Init(void) { pwm_left = pwm_right = 0; dir_left = dir_right = FORWARD; }
+/* Set simulated left motor direction. */
 void Motor_SetLeftDirection(unsigned char forward) { dir_left = forward ? FORWARD : REVERSE; }
+/* Set simulated right motor direction. */
 void Motor_SetRightDirection(unsigned char forward) { dir_right = forward ? FORWARD : REVERSE; }
-void Motor_SetLeftSpeed(unsigned int speed) { pwm_left = speed > 1000u ? 1000u : speed; }
-void Motor_SetRightSpeed(unsigned int speed) { pwm_right = speed > 1000u ? 1000u : speed; }
+/* Match the PIC32 Motor.c duty-cycle adjustment exactly: zero stays stopped. */
+/* Apply the same acceleration offset and PWM limit as the PIC32. */
+static int SimMotor_AdjustPWM(unsigned int speed) {
+    if (speed > 0) {
+        speed += ACCELERATE;
+    }
+    if (speed > 1000) {
+        speed = 1000;
+    }
+    return (int)speed;
+}
+/* Set simulated left PWM after acceleration adjustment. */
+void Motor_SetLeftSpeed(unsigned int speed) { pwm_left = SimMotor_AdjustPWM(speed); }
+/* Set simulated right PWM after acceleration adjustment. */
+void Motor_SetRightSpeed(unsigned int speed) { pwm_right = SimMotor_AdjustPWM(speed); }
+/* Zero both simulated motor PWM values. */
 void Motor_Stop(void) { pwm_left = pwm_right = 0; }
+/* Read signed simulated left PWM. */
+int Motor_GetSignedLeftPWM(void) { return dir_left == FORWARD ? pwm_left : -pwm_left; }
+/* Read signed simulated right PWM. */
+int Motor_GetSignedRightPWM(void) { return dir_right == FORWARD ? pwm_right : -pwm_right; }
+/* Set both simulated motor directions. */
+void Motor_Direction(unsigned char forward) { Motor_SetLeftDirection(forward); Motor_SetRightDirection(forward); }
+/* Set both simulated motor speeds. */
+void Motor_Speed(unsigned int speed) { Motor_SetLeftSpeed(speed); Motor_SetRightSpeed(speed); }
+/* Drive both simulated motors forward. */
+void Motor_Forward(unsigned int speed) { Motor_Direction(FORWARD); Motor_Speed(speed); }
+/* Drive both simulated motors backward. */
+void Motor_Reverse(unsigned int speed) { Motor_Direction(REVERSE); Motor_Speed(speed); }
+/* Command a rightward simulated pivot. */
+void Motor_TurnRight(unsigned int speed) { Motor_SetLeftDirection(FORWARD); Motor_SetRightDirection(REVERSE); Motor_Speed(speed); }
 
-/* Simulated ES timer: Navigation.c schedules its existing 10 ms callbacks. */
-uint32_t ES_Timer_GetTime(void) { return sim_clock_ms; }
-void ES_Timer_InitTimer(uint8_t slot, uint32_t duration) {
-    if (slot == NAV_TIMER) {
-        next_nav_timer_ms = sim_clock_ms + duration;
-        timer_active = 1;
+/* The simulator has no servo hardware; stub the exact servo API. */
+static int servo1_open;
+/* Reset the simulated servo state. */
+void Servo_Init(void) { servo1_open = 0; }
+/* Open the simulated feeder. */
+void Servo_Open(void) { servo1_open = 1; }
+/* Close the simulated feeder. */
+void Servo_Close(void) { servo1_open = 0; }
+
+/* The hardware logger is not linked into the DLL. bridge.py prints telemetry. */
+/* Initialize state displayed by simulator logging. */
+void Logger_Init(void) { displayed_state = FIND_TAPE; displayed_reverse = 0; }
+/* No physical KILL SWITCH in CoppeliaSim. */
+/* Allow navigation to run in simulation. */
+unsigned char Logger_RunEnabled(uint32_t now) { (void)now; return 1; }
+/* Show only branch diagnostics from the simulated UART stream. */
+void Logger_Send(const char *message) {
+    if (message && strncmp(message, "BRANCH ", 7) == 0) {
+        fputs(message, stdout);
+        fflush(stdout);
     }
 }
+/* Complete the simulated logger flush. */
+void Logger_Flush(void) {}
+/* Update the state and direction visible to Python. */
+void Logger_Update(uint32_t now, RobotState state, unsigned char reverse,
+                   unsigned char fb, const unsigned char tape[6]) {
+    (void)now; (void)fb; (void)tape;
+    displayed_state = state; displayed_reverse = reverse;
+}
+
+/* Simulator time drives the existing 10-ms ES navigation service. */
+/* Return simulated clock time in milliseconds. */
+uint32_t ES_Timer_GetTime(void) { return sim_clock_ms; }
+/* Schedule the next simulated navigation tick. */
+void ES_Timer_InitTimer(uint8_t slot, uint32_t duration) {
+    if (slot == NAV_TIMER) { next_nav_timer_ms = sim_clock_ms + duration; timer_active = 1; }
+}
+/* Deliver framework events directly to navigation. */
 uint8_t ES_PostToService(uint8_t priority, ES_Event event) {
-    (void)priority;
-    RunNavigation(event);
-    return 1u;
+    (void)priority; (void)RunNavigation(event); return 1;
 }
 
-/* Servo/flywheel hardware is stubbed; bumper behavior comes from Bumper.c. */
-void Servo_Init(void) {}
-void Servo1_Open(void) {} void Servo1_Close(void) {}
-void Servo2_Open(void) {} void Servo2_Close(void) {}
-void Servo3_Open(void) {} void Servo3_Close(void) {}
-/* The real Flywheel.c accesses PIC32 hardware LAT/TRIS registers.
- * Keep the hardware implementation in ECE118_Final.X for the UNO32.
- * These simulator no-op functions resolve Navigation.c references until
- * flywheel object commands are exposed and mapped in bridge.py.
- */
-void Flywheel_Init(void) {}
-void Flywheel_Start(void) {}
-void Flywheel_Stop(void) {}
-/* The robot sources now use BEACON_INPUT from IO_Ports.h on both targets.
- * Only this adapter receives the Python Forward sensor and writes its
- * virtual port pin; no direct SimHost call is made by Opponent.c. */
 
-EXPORT void SimHost_SetOpponentDetected(unsigned char detected) {
-    sim_opponent_detected = detected ? 1u : 0u;
-}
-
-/* Digital contact input from the physical bumper force sensor. */
-EXPORT void SimHost_SetBumperPressed(unsigned char pressed) {
-    sim_bumper_input = pressed ? 0 : 1;
-}
-
-EXPORT void SimHost_SetRearBumperPressed(unsigned char pressed) {
-    sim_rear_bumper_input = pressed ? 0 : 1;
-}
-
+/* Initialize simulator inputs, motors, and navigation. */
 EXPORT void SimHost_Init(void) {
-    sim_opponent_detected = 0;
     sim_bumper_input = 1;
-    sim_rear_bumper_input = 1;
+    sim_opponent_detected = 0;
+    sim_clock_ms = next_nav_timer_ms = 0;
+    timer_active = 0;
+    for (int i = 0; i < 7; ++i) sim_tape_pins[i] = 0;
     Motor_Init();
     TapeSensor_Init();
-    Bumper_Init(); Servo_Init(); Flywheel_Init(); Opponent_Init();
-    for (int i=0; i<7; ++i) sim_tape_pins[i] = 0;
-    sim_clock_ms = 0;
-    next_nav_timer_ms = 0;
-    timer_active = 0;
-    /* Run EXACTLY the existing Navigation.c initialization event. */
-    RunNavigation((ES_Event){ ES_INIT, 0u });
+    (void)RunNavigation((ES_Event){ES_INIT, 0});
 }
-
-/* Sensor order matches TapeSensor_ReadValues() and TOP in TapeSensor.c:
- * [0] FrontLeft [1] FrontMiddle [2] FrontRight
- * [3] RearLeft  [4] RearMiddle  [5] RearRight [6] Top/banner.
- * 1 means black tape (or banner detected), 0 means white/no banner.
- */
-EXPORT void SimHost_SetSensors(unsigned char front_left, unsigned char front_middle,
-                               unsigned char front_right, unsigned char rear_left,
-                               unsigned char rear_middle, unsigned char rear_right,
-                               unsigned char banner) {
-    const unsigned char values[7] = {
-        front_left, front_middle, front_right,
-        rear_left, rear_middle, rear_right, banner
-    };
-    for (int i=0; i<7; ++i) sim_tape_pins[i] = values[i] ? 1u : 0u;
+/* Provide simulated tape and TOP sensor readings. */
+EXPORT void SimHost_SetSensors(unsigned char fl, unsigned char fm,
+    unsigned char fr, unsigned char rl, unsigned char rm, unsigned char rr,
+    unsigned char top) {
+    const unsigned char bits[7] = {fl,fm,fr,rl,rm,rr,top};
+    for (int i = 0; i < 7; ++i) sim_tape_pins[i] = bits[i] ? 1 : 0;
 }
-
-/* Advance the existing Navigation.c using CoppeliaSim's simulation clock. */
+/* Pass measured yaw to opponent scanning. */
+EXPORT void SimHost_SetHeadingTenths(int yawTenths) {
+    Opponent_SetHeadingTenths(yawTenths);
+}
+/* Set simulated forward-beam detection. */
+EXPORT void SimHost_SetOpponentDetected(unsigned char detected) {
+    sim_opponent_detected = detected ? 1 : 0;
+}
+/* Return completed simulated opponent shots. */
+EXPORT unsigned char SimHost_GetShotsCompleted(void) { return Opponent_ShotsCompleted(); }
+/* Convert bumper pressed state to active-low input. */
+EXPORT void SimHost_SetBumperPressed(unsigned char pressed) {
+    sim_bumper_input = pressed ? 0 : 1; /* Physical FB is active-low. */
+}
+/* Advance simulation time and dispatch timer ticks. */
 EXPORT void SimHost_Step(double seconds) {
     if (seconds < 0) return;
-    uint32_t target_ms = (uint32_t)(seconds * 1000.0 + 0.5);
-    if (target_ms < sim_clock_ms) return;
-    int max_events = 1000; /* Avoid runaway if simulation time jumps. */
-    while (timer_active && target_ms >= next_nav_timer_ms && max_events-- > 0) {
+    uint32_t target = (seconds * 1000.0 + 0.5);
+    if (target < sim_clock_ms) return;
+    int budget = 1000;
+    while (timer_active && target >= next_nav_timer_ms && budget-- > 0) {
         sim_clock_ms = next_nav_timer_ms;
         timer_active = 0;
-        /* Forward edge-triggered bumper events into the original C service. */
-        CheckNavigationEvents();
-        RunNavigation((ES_Event){ ES_TIMEOUT, NAV_TIMER });
+        (void)RunNavigation((ES_Event){ES_TIMEOUT, NAV_TIMER});
     }
-    sim_clock_ms = target_ms;
+    sim_clock_ms = target;
 }
-
+/* Return signed PWM values to the simulator. */
 EXPORT void SimHost_GetMotors(int *left, int *right) {
-    if (left)  *left  = (int)pwm_left * (dir_left == FORWARD ? +1 : -1);
-    if (right) *right = (int)pwm_right * (dir_right == FORWARD ? +1 : -1);
+    if (left) *left = Motor_GetSignedLeftPWM();
+    if (right) *right = Motor_GetSignedRightPWM();
 }
-
-
-
-/* Simulator implementations of the remaining Motor.h movement helpers.
- * Keep the hardware Motor.c unchanged; the simulator DLL uses this adapter. */
-void Motor_TurnLeft(unsigned int speed) {
-    Motor_SetLeftDirection(REVERSE);
-    Motor_SetRightDirection(FORWARD);
-    Motor_Speed(speed);
-}
-
-void Motor_TurnLeftArc(unsigned int speed) {
-    Motor_Direction(FORWARD);
-    Motor_SetLeftSpeed(speed / 3u);
-    Motor_SetRightSpeed(speed);
-}
-
-void Motor_TurnRightArc(unsigned int speed) {
-    Motor_Direction(FORWARD);
-    Motor_SetLeftSpeed(speed);
-    Motor_SetRightSpeed(speed / 3u);
-}
-
-/* Motor helpers, bumper edge detection, and diagnostic state names. */
-
-void Motor_Direction(unsigned char direction) {
-    Motor_SetLeftDirection(direction);
-    Motor_SetRightDirection(direction);
-}
-void Motor_Speed(unsigned int speed) {
-    Motor_SetLeftSpeed(speed);
-    Motor_SetRightSpeed(speed);
-}
-void Motor_Forward(unsigned int speed) {
-    Motor_Direction(FORWARD);
-    Motor_Speed(speed);
-}
-void Motor_Reverse(unsigned int speed) {
-    Motor_Direction(REVERSE);
-    Motor_Speed(speed);
-}
-void Motor_TurnRight(unsigned int speed) {
-    Motor_SetLeftDirection(FORWARD);
-    Motor_SetRightDirection(REVERSE);
-    Motor_Speed(speed);
-}
-
-extern unsigned int Navigation_GetDiagnosticState(void);
+/* Return current navigation state as text. */
 EXPORT const char *SimHost_GetStateName(void) {
-    unsigned int state = Navigation_GetDiagnosticState();
-    switch (state) {
-        case 0: return "FIND_TAPE";
-        case 1: return "FOLLOW_TAPE";
-        case 2: return "BOUNDARY_BACK_UP";
-        case 3: return "BOUNDARY_TURN";
-        case 4: return "BUMPED";
-        case 5: return "SHOOT_AT_TOWER";
-        case 6: return Opponent_GetStateName();
-        case 7: return "DONE";
-        default: return "UNKNOWN";
-    }
+    static const char *const names[] = {"FIND_TAPE","FOLLOW_TAPE","BOUNDARY_BACK_UP","BOUNDARY_TURN","OPP_SEARCH","OPP_APPROACH","OPP_SHOT","TOWER_SHOT","DONE"};
+    return (size_t)displayed_state < sizeof(names)/sizeof(names[0])
+        ? names[displayed_state] : "UNKNOWN";
 }
+/* Return the navigation direction flag. */
+EXPORT unsigned char SimHost_IsDrivingInReverse(void) { return displayed_reverse; }
 
-/* Diagnostics exported to bridge.py; all decisions remain in Navigation.c. */
-extern unsigned char Navigation_IsDrivingInReverse(void);
-extern unsigned char Navigation_EscapeStoppedByRearTape(void);
-EXPORT unsigned char SimHost_IsDrivingInReverse(void) {
-    return Navigation_IsDrivingInReverse();
-}
-EXPORT unsigned char SimHost_EscapeStoppedByRearTape(void) {
-    return Navigation_EscapeStoppedByRearTape();
-}
+/* Read completed tower feed cycles for CoppeliaSim telemetry. */
+/* Return completed tower shots. */
+EXPORT int SimHost_GetTowerShotsCompleted(void) { return Tower_ShotsCompleted(); }
+
+/* Flush GCC gcov counters on request (the DLL remains loaded in Python). */
+#ifdef ECE118_COVERAGE
+extern void __gcov_dump(void);
+/* Write gcov counters after a completed angle. */
+EXPORT void SimHost_CoverageDump(void) { __gcov_dump(); }
+extern void __gcov_reset(void);
+/* Clear gcov counters before the next angle. */
+EXPORT void SimHost_CoverageReset(void) { __gcov_reset(); }
+#endif
