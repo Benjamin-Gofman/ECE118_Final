@@ -1,3 +1,42 @@
+#include <stdio.h>
+/* OPPONENT BYPASS DECISION TABLE (12 STEP sequence, front bumper)
+ *
+ * STEP | State / phase               | Action                           | Next
+ * -----+-----------------------------+----------------------------------+----------------------
+ *   1  | FIND_TAPE / FOLLOW_TAPE     | Search for or follow tape        | FB=1 -> STEP 2
+ *   2  | OPP_BYPASS_1                | Start first opponent bypass      | STEP 3
+ *   3  | OPP_BACK_UP                 | Reverse 400 ms                   | STEP 4
+ *   4  | EXIT_TURN                   | Turn right 90 deg                | STEP 5
+ *   5  | EXIT_SIDE                   | Forward 700 ms, check FB         | STEP 6
+ *   6  | EXIT_TURN_LEFT              | Turn left 90 deg                 | STEP 7
+ *   7  | EXIT_FORWARD                | Forward 700 ms, check FB / FR    | STEP 8
+ *   8  | EXIT_FINAL_LEFT             | Turn left 90 deg                 | STEP 9
+ *   9  | FIND_TAPE                   | Search for tape                  | FB=1 -> STEP 10
+ *  10  | OPP_BYPASS_2                | Retry second bypass after FB     | STEP 11
+ *  11  | OPP_BACK_UP                 | Reverse 400 ms                   | STEP 12
+ *  12  | EXIT_RETRY_RIGHT            | Turn right 90 deg                | STEP 7, then STEP 8
+ *
+ * Steps 1-3 and 9-11 are initiated by Navigation.c; Opponent.c controls
+ * the corresponding EXIT_* turn and forward stages. During the retry,
+ * STEP 7 uses EXIT_FORWARD_RETRY and STEP 8 uses EXIT_FINAL_LEFT.
+ * A new bumper hit can interrupt an active bypass and restart retreat.
+ * YAW TURN TRACKING (90 degree bypass turns)
+ * - Heading is supplied in tenths of a degree (900 = 90 deg)
+ * - Save first heading and accumulate later changes (delta)
+ * - Wrap delta to -1800..+1800 to handle crossing +/-180 deg
+ * - Right phases count negative delta; left phases count positive delta
+ * - bypassTurnTenths controls completion when YAW is available
+ * - Without YAW, completion falls back to elapsed time
+ * Distances reported by FEET/TOTAL belong to Navigation.c; this table
+ * documents the existing sequence only and does not change its behavior.
+ * BEACON CONTACT CLASSIFICATION (analog V4, 2 kHz)
+ * - FB 1 -> 0 starts V4 scan during OPP_BACK_UP; next STEP stops it
+ * - OPPONENT_STATUS: 0=NONE 1=SIDE_ONE 2=SIDE_TWO 3=BOTH
+ * - A valid beacon contact adds its side to the status bitmask
+ * - Status 2 (SIDE_TWO) plus confirmed TOP during repeat STEP 7 permits one shot
+ * - Reacquiring tape after bypass or completing that shot resets both flags
+ */
+
 /* Single opponent implementation; exit behavior selected by ENABLE_BACK_SENSORS. */
 // Search for the opponent and run the two-shot sequence
 #include <xc.h>
@@ -8,7 +47,11 @@
 #include "Servo.h"
 #include "TapeSensor.h"
 #include "ES_Configure.h"
+#include "BeaconDetector.h"
 
+static OpponentStatus opponentStatus;
+static int contactActive, contactSecondSide;
+static int opponentShotClaimed;
 static int enabled, samples, shots;  // Beam gate, hit count, shot count.
 static int approachAfterScan;        // Require a new bumper contact after both towers.
 static int lastWasTurning;           // Whether last tick commanded a rotation.
@@ -28,6 +71,153 @@ static uint32_t scanStartedAt;       // Time the latest opponent search began.
 static uint32_t turningMs;           // Accumulated active rotation time (PIC32 estimate).
 static uint32_t lastScanTick;        // Previous time used for rotation accounting.
 static Phase phase;                  // Private opponent/feeder stage.
+
+typedef enum {
+    BYPASS_IDLE, BYPASS_RIGHT, BYPASS_SIDE, BYPASS_LEFT,
+    BYPASS_FORWARD, BYPASS_FINAL_LEFT, BYPASS_RETRY_RIGHT,
+    BYPASS_RETRY_FORWARD, BYPASS_FINISHED
+} BypassPhase;
+static BypassPhase bypassPhase = BYPASS_IDLE;
+static uint32_t bypassSince;
+static int bypassYawValid, bypassLastYaw, bypassTurnTenths;
+
+/* A contact is first-side until STEP 9 has been reached, then second-side */
+void Opponent_ContactBegin(int secondSide) {
+    contactSecondSide = secondSide;
+    contactActive = 1;
+    Opponent_ContactSample();
+}
+const char *Opponent_StatusName(void) {
+    switch (opponentStatus) {
+        case OPPONENT_SIDE_ONE: return "SIDE_ONE";
+        case OPPONENT_SIDE_TWO: return "SIDE_TWO";
+        case OPPONENT_BOTH: return "BOTH";
+        default: return "NONE";
+    }
+}
+OpponentStatus Opponent_GetStatus(void) { return opponentStatus; }
+static void Opponent_LogStatus(const char *reason) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "OPPONENT STATUS=%u (%s) REASON=%s\r\n",
+             (unsigned)opponentStatus, Opponent_StatusName(), reason);
+    Logger_Send(msg);
+}
+void Opponent_ContactSample(void) {
+    if (!contactActive || !Beacon_Valid() || !Beacon_Present()) return;
+    OpponentStatus side = contactSecondSide ? OPPONENT_SIDE_TWO : OPPONENT_SIDE_ONE;
+    if (!(opponentStatus & side)) {
+        Logger_Send(contactSecondSide ? "BEACON SIDE TWO: OPPONENT\r\n" :
+                                      "BEACON SIDE ONE: OPPONENT\r\n");
+        opponentStatus = (OpponentStatus)(opponentStatus | side);
+        Opponent_LogStatus("BEACON CONFIRMED");
+    }
+}
+void Opponent_ContactEnd(void) {
+    char msg[150];
+    OpponentStatus side = contactSecondSide ? OPPONENT_SIDE_TWO : OPPONENT_SIDE_ONE;
+    if (contactActive) {
+        if (!Beacon_Valid()) {
+            Logger_Send("BEACON CONTACT: UNKNOWN (ADC INVALID)\r\n");
+        } else if (!(opponentStatus & side)) {
+            Logger_Send(contactSecondSide ? "BEACON SIDE TWO: OBSTACLE (NO SIGNAL)\r\n" :
+                                          "BEACON SIDE ONE: OBSTACLE (NO SIGNAL)\r\n");
+        }
+    }
+    snprintf(msg, sizeof(msg),
+             "BEACON CONTACT RESULT: side=%s OPPONENT STATUS=%u (%s) V4=%s\r\n",
+             contactSecondSide ? "TWO" : "ONE", (unsigned)opponentStatus,
+             Opponent_StatusName(),
+             Beacon_Valid() ? (Beacon_Present() ? "PRESENT" : "ABSENT") : "INVALID");
+    Logger_Send(msg);
+    contactActive = 0;
+}
+/* A new tape path or completed opponent shot starts a new classification */
+void Opponent_ResetSides(void) {
+    if (opponentStatus != OPPONENT_NONE) Opponent_LogStatus("RESET REQUESTED");
+    opponentStatus = OPPONENT_NONE;
+    contactActive = contactSecondSide = 0;
+    opponentShotClaimed = 0;
+    Opponent_LogStatus("RESET");
+}
+int Opponent_SidesConfirmed(void) { return opponentStatus == OPPONENT_BOTH; }
+int Opponent_ShotClaim(void) {
+    if (!(opponentStatus & OPPONENT_SIDE_TWO) || opponentShotClaimed) return 0;
+    opponentShotClaimed = 1;
+    Opponent_LogStatus("SHOT CLAIMED");
+    return 1;
+}
+
+/* Preserve 12-step obstacle maneuver without changing opponent shooting */
+void Opponent_BypassCancel(void) {
+    bypassPhase = BYPASS_IDLE;
+    bypassYawValid = bypassTurnTenths = 0;
+}
+
+static void BypassNext(BypassPhase next, uint32_t now) {
+    Motor_Stop();
+    bypassPhase = next;
+    bypassSince = now;
+    bypassYawValid = bypassTurnTenths = 0;
+}
+
+void Opponent_StartBypass(uint32_t now) {
+    Opponent_Cancel();
+    BypassNext(BYPASS_RIGHT, now);
+}
+
+void Opponent_StartBypassRetry(uint32_t now) {
+    Opponent_Cancel();
+    BypassNext(BYPASS_RETRY_RIGHT, now);
+}
+
+int Opponent_BypassStageNumber(void) {
+    switch (bypassPhase) {
+        case BYPASS_RIGHT: return 4;
+        case BYPASS_SIDE: return 5;
+        case BYPASS_LEFT: return 6;
+        case BYPASS_FORWARD: case BYPASS_RETRY_FORWARD: return 7;
+        case BYPASS_FINAL_LEFT: return 8;
+        case BYPASS_RETRY_RIGHT: return 12;
+        default: return 0;
+    }
+}
+
+static void BypassTurnLeft(void) {
+    Motor_SetLeftDirection(REVERSE);
+    Motor_SetRightDirection(FORWARD);
+    Motor_Speed(SLOW_PWM);
+}
+
+OpponentResult Opponent_BypassUpdate(uint32_t now) {
+    uint32_t elapsed = now - bypassSince;
+    int turnDone = (bypassYawValid && bypassTurnTenths >= OPP_BYPASS_TURN_DEG10) ||
+            (!bypassYawValid && elapsed >= EXIT_TURN_REAL_MS) ||
+            elapsed >= EXIT_TURN_MAX_MS;
+    switch (bypassPhase) {
+        case BYPASS_RIGHT:
+            if (turnDone) { BypassNext(BYPASS_SIDE, now); return OPP_BUSY; }
+            Motor_TurnRight(SLOW_PWM); return OPP_BUSY;
+        case BYPASS_SIDE:
+            if (elapsed >= OPP_BYPASS_SIDE_MS) { BypassNext(BYPASS_LEFT, now); return OPP_BUSY; }
+            Motor_Forward(NORMAL_PWM); return OPP_BUSY;
+        case BYPASS_LEFT:
+            if (turnDone) { BypassNext(BYPASS_FORWARD, now); return OPP_BUSY; }
+            BypassTurnLeft(); return OPP_BUSY;
+        case BYPASS_FORWARD:
+        case BYPASS_RETRY_FORWARD:
+            if (elapsed >= OPP_BYPASS_FORWARD_MS) { BypassNext(BYPASS_FINAL_LEFT, now); return OPP_BUSY; }
+            Motor_Forward(NORMAL_PWM); return OPP_BUSY;
+        case BYPASS_RETRY_RIGHT:
+            if (turnDone) { BypassNext(BYPASS_RETRY_FORWARD, now); return OPP_BUSY; }
+            Motor_TurnRight(SLOW_PWM); return OPP_BUSY;
+        case BYPASS_FINAL_LEFT:
+            if (turnDone) { BypassNext(BYPASS_FINISHED, now); return OPP_FINISHED; }
+            BypassTurnLeft(); return OPP_BUSY;
+        case BYPASS_FINISHED: return OPP_FINISHED;
+        default: return OPP_NOT_FOUND;
+    }
+}
+
 
 /* Turn toward the current scan leg: left first, then right. */
 static void Opponent_PivotScan(void) {
@@ -53,13 +243,16 @@ static OpponentResult Opponent_FailScan(void) {
 
 // Reset opponent state and configure the IR filter input
 void Opponent_Init(void) {
-    if (ENABLE_FORWARD_SENSOR) BEACON_TRIS = 1;
+    opponentStatus = OPPONENT_NONE;
+    contactActive = contactSecondSide = 0;
+    opponentShotClaimed = 0;
     enabled = samples = shots = approachAfterScan = 0;
     phaseSince = scanStartedAt = lastScanTick = turningMs = 0;
     headingValid = lastWasTurning = lastHeading = headingTravel = 0;
     exitHeadingTravel = exitHeadingValid = rearTapeSamples = 0;
     earlyScan = scanLeg = 0;
     phase = IDLE;
+    Opponent_BypassCancel();
 }
 
 /* Disable the forward-beam gate. */
@@ -69,7 +262,7 @@ void Opponent_Disable(void) {
 
 /* Only Opponent_Update uses raw forward-beam detection. */
 static int Opponent_Detected(void) {
-    return ENABLE_FORWARD_SENSOR && enabled && (BEACON_INPUT != 0);
+    return ENABLE_FORWARD_SENSOR && enabled && Beacon_Present();
 }
 
 /* Return completed feed-cycle count. */
@@ -88,6 +281,7 @@ void Opponent_Cancel(void) {
     scanTurnActive = 0;
     scanTurnCommanded = 0;
     exitHeadingTravel = exitHeadingValid = rearTapeSamples = 0;
+    Opponent_BypassCancel();
 }
 
 /* Begin a fresh search after a front bumper hit. */
@@ -125,8 +319,29 @@ void Opponent_StartFeeding(uint32_t now) {
     phase = AIM_CONFIRMED;
 }
 
-/* Provide measured robot yaw to the simulator; not used by PIC32 hardware. */
+/* Track 90 degree bypass turns using YAW in tenths of a degree
+ * Normalize wraparound at +/-180 degrees before accumulating rotation
+ * Count negative changes for right turns and positive changes for left
+ * Simulator provides YAW; PIC32 uses the timed fallback
+ */
 void Opponent_SetHeadingTenths(int heading) {
+    if (bypassPhase != BYPASS_IDLE && bypassPhase != BYPASS_FINISHED) {
+        if (!bypassYawValid) {
+            bypassLastYaw = heading;
+            bypassYawValid = 1;
+        } else {
+            int delta = heading - bypassLastYaw;
+            while (delta > 1800) delta -= 3600;
+            while (delta < -1800) delta += 3600;
+            bypassLastYaw = heading;
+            if (bypassPhase == BYPASS_RIGHT || bypassPhase == BYPASS_RETRY_RIGHT) {
+                if (delta < 0) bypassTurnTenths -= delta;
+            } else if (bypassPhase == BYPASS_LEFT || bypassPhase == BYPASS_FINAL_LEFT) {
+                if (delta > 0) bypassTurnTenths += delta;
+            }
+        }
+        return;
+    }
     if (phase != SCAN && phase != EXIT_TURN) return;
     if (phase == EXIT_TURN && !exitHeadingValid) {
         lastHeading = heading;

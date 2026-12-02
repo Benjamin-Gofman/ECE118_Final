@@ -227,7 +227,11 @@ static const char *Logger_StateName(RobotState state) {
         "OPP_APPROACH",
         "OPP_SHOT",
         "TOWER_SHOT",
-        "DONE"
+        "DONE",
+        "OPP_BACK_UP",
+        "OPP_BYPASS_1",
+        "OPP_BYPASS_2",
+        "OPP_BYPASS_3"
     };
 
     int index = state;

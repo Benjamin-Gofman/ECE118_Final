@@ -14,6 +14,7 @@
 #include "Opponent.h"
 #include "Tower.h"
 #include "Servo.h"
+#include "AD.h"
 #include "ES_Framework.h"
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
@@ -30,12 +31,29 @@ unsigned char sim_rear_bumper_input = 1;
 unsigned char sim_rear_bumper_tris = 1;
 unsigned char sim_opponent_detected = 0;
 unsigned char sim_opponent_tris = 1;
+static uint16_t sim_beacon_raw = 550; // 1774 mV: ABSENT by default
+static unsigned int sim_adc_pins;
+EXPORT void SimHost_SetBeaconRaw(int raw) {
+    if (raw >= 0 && raw <= 1023) sim_beacon_raw = (uint16_t)raw;
+}
+unsigned int AD_Init(void) { return 1; }
+unsigned int AD_AddPins(unsigned int mask) { sim_adc_pins |= mask; return 1; }
+unsigned int AD_ActivePins(void) { return sim_adc_pins; }
+unsigned int AD_IsNewDataReady(void) { return 1; }
+unsigned int AD_ReadADPin(unsigned int pin) { return pin == AD_PORTV4 ? sim_beacon_raw : 0xffffu; }
 static int pwm_left, pwm_right;
 static int dir_left = FORWARD, dir_right = FORWARD;
 static uint32_t sim_clock_ms, next_nav_timer_ms;
 static int timer_active;
 static RobotState displayed_state = FIND_TAPE;
 static int displayed_reverse = 0;
+#define STEP_QUEUE_SIZE 32
+static unsigned char step_queue[STEP_QUEUE_SIZE];
+static unsigned int step_read, step_write;
+EXPORT int SimHost_PopStep(void) {
+    if (step_read == step_write) return 0;
+    return step_queue[(step_read++) % STEP_QUEUE_SIZE];
+}
 
 /* Match Motor.h's hardware API; values are commanded PWM, not encoder RPM. */
 /* Reset simulated motor PWM and directions. */
@@ -76,30 +94,60 @@ void Motor_Reverse(unsigned int speed) { Motor_Direction(REVERSE); Motor_Speed(s
 /* Command a rightward simulated pivot. */
 void Motor_TurnRight(unsigned int speed) { Motor_SetLeftDirection(FORWARD); Motor_SetRightDirection(REVERSE); Motor_Speed(speed); }
 
-/* The simulator has no servo hardware; stub the exact servo API. */
-static int servo1_open;
-/* Reset the simulated servo state. */
-void Servo_Init(void) { servo1_open = 0; }
-/* Open the simulated feeder. */
-void Servo_Open(void) { servo1_open = 1; }
-/* Close the simulated feeder. */
-void Servo_Close(void) { servo1_open = 0; }
+/* Simulator-only nonblocking timing for the two servo shot phases. */
+static int sim_servo_phase;
+static uint32_t sim_servo_since;
+void Servo_Init(void) { sim_servo_phase = 0; sim_servo_since = 0; }
+void Servo_StartShot(uint32_t now) { sim_servo_phase = 1; sim_servo_since = now; }
+int Servo_UpdateShot(uint32_t now) {
+    uint32_t elapsed = now - sim_servo_since;
+    switch (sim_servo_phase) {
+        case 1:
+            if (elapsed >= BETWEEN_GATES_MS) { sim_servo_phase = 2; sim_servo_since = now; }
+            break;
+        case 2:
+            if (elapsed >= BACK_OPEN_MS) { sim_servo_phase = 3; sim_servo_since = now; }
+            break;
+        case 3:
+            if (elapsed >= BRIDGE_AFTER_FEED_MS) { sim_servo_phase = 4; sim_servo_since = now; }
+            break;
+        case 4:
+            if (elapsed >= BETWEEN_GATES_MS) { sim_servo_phase = 0; return 1; }
+            break;
+        default: break;
+    }
+    return 0;
+}
+void Servo_CancelShot(void) { sim_servo_phase = 0; }
 
 /* The hardware logger is not linked into the DLL. bridge.py prints telemetry. */
 /* Initialize state displayed by simulator logging. */
-void Logger_Init(void) { displayed_state = FIND_TAPE; displayed_reverse = 0; }
+void Logger_Init(void) { displayed_state = FIND_TAPE; displayed_reverse = 0; step_read = step_write = 0; }
 /* No physical KILL SWITCH in CoppeliaSim. */
 /* Allow navigation to run in simulation. */
 unsigned char Logger_RunEnabled(uint32_t now) { (void)now; return 1; }
 /* Show only branch diagnostics from the simulated UART stream. */
 void Logger_Send(const char *message) {
-    if (message && strncmp(message, "BRANCH ", 7) == 0) {
+    if (message && strncmp(message, "STEP ", 5) == 0) {
+        int number = 0, consumed = 0;
+        if (sscanf(message, "STEP %d%n", &number, &consumed) == 1 && number >= 1 && number <= 12) {
+            if (step_write - step_read < STEP_QUEUE_SIZE)
+                step_queue[(step_write++) % STEP_QUEUE_SIZE] = (unsigned char)number;
+            printf("\033[5;97mSTEP %d\033[0m%s", number, message + consumed);
+        } else fputs(message, stdout);
+        fflush(stdout);
+    } else if (message &&
+               (strncmp(message, "BRANCH ", 7) == 0 ||
+                strncmp(message, "BEACON ", 7) == 0 ||
+                strncmp(message, "OPPONENT CONFIRMED:", 19) == 0 ||
+                strncmp(message, "OPPONENT SHOT", 13) == 0)) {
         fputs(message, stdout);
         fflush(stdout);
     }
 }
 /* Complete the simulated logger flush. */
 void Logger_Flush(void) {}
+void Logger_Service(uint32_t now) { (void)now; }
 /* Update the state and direction visible to Python. */
 void Logger_Update(uint32_t now, RobotState state, unsigned char reverse,
                    unsigned char fb, const unsigned char tape[6]) {
@@ -124,9 +172,12 @@ uint8_t ES_PostToService(uint8_t priority, ES_Event event) {
 EXPORT void SimHost_Init(void) {
     sim_bumper_input = 1;
     sim_opponent_detected = 0;
+    sim_beacon_raw = 550;
+    sim_adc_pins = 0;
     sim_clock_ms = next_nav_timer_ms = 0;
     timer_active = 0;
     for (int i = 0; i < 7; ++i) sim_tape_pins[i] = 0;
+    sim_tape_pins[6] = 1; /* TOP idle, active-low banner input. */
     Motor_Init();
     TapeSensor_Init();
     (void)RunNavigation((ES_Event){ES_INIT, 0});
@@ -145,6 +196,7 @@ EXPORT void SimHost_SetHeadingTenths(int yawTenths) {
 /* Set simulated forward-beam detection. */
 EXPORT void SimHost_SetOpponentDetected(unsigned char detected) {
     sim_opponent_detected = detected ? 1 : 0;
+    sim_beacon_raw = detected ? 610 : 550; /* 1968 mV vs 1774 mV */
 }
 /* Return completed simulated opponent shots. */
 EXPORT unsigned char SimHost_GetShotsCompleted(void) { return Opponent_ShotsCompleted(); }
@@ -172,12 +224,15 @@ EXPORT void SimHost_GetMotors(int *left, int *right) {
 }
 /* Return current navigation state as text. */
 EXPORT const char *SimHost_GetStateName(void) {
-    static const char *const names[] = {"FIND_TAPE","FOLLOW_TAPE","BOUNDARY_BACK_UP","BOUNDARY_TURN","OPP_SEARCH","OPP_APPROACH","OPP_SHOT","TOWER_SHOT","DONE"};
+    static const char *const names[] = {"FIND_TAPE","FOLLOW_TAPE","BOUNDARY_BACK_UP","BOUNDARY_TURN","OPP_SEARCH","OPP_APPROACH","OPP_SHOT","TOWER_SHOT","DONE","OPP_BACK_UP","OPP_BYPASS_1","OPP_BYPASS_2","OPP_BYPASS_3","OPP_BEACON_SHOT"};
     return (size_t)displayed_state < sizeof(names)/sizeof(names[0])
         ? names[displayed_state] : "UNKNOWN";
 }
 /* Return the navigation direction flag. */
 EXPORT unsigned char SimHost_IsDrivingInReverse(void) { return displayed_reverse; }
+
+/* Expose the navigation boundary marker for simulator status lines */
+EXPORT unsigned char SimHost_BoundaryKnown(void) { return (unsigned char) Navigation_BoundaryKnown(); }
 
 /* Read completed tower feed cycles for CoppeliaSim telemetry. */
 /* Return completed tower shots. */
@@ -192,3 +247,5 @@ extern void __gcov_reset(void);
 /* Clear gcov counters before the next angle. */
 EXPORT void SimHost_CoverageReset(void) { __gcov_reset(); }
 #endif
+
+EXPORT int SimHost_OpponentStatus(void) { return (int)Opponent_GetStatus(); }

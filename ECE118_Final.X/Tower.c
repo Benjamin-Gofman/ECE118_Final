@@ -6,9 +6,9 @@
 static int shots;            // Completed tower feed cycles: 0..2.
 static int armed;            // A new distinct banner may trigger.
 static int bannerSamples;    // Consecutive safe TOP detections.
-static int clearTracking;    // Tracks continuous TOP=0 period.
+static int clearTracking;    // Tracks continuous absence of a banner.
 static uint32_t clearSince;  // Time when banner became absent.
-static uint32_t lastShotAt;  // Start time of previous tower shot.
+static uint32_t lastShotAt;  // Completion time of previous tower shot.
 static int shotActive;       // A tower shot is in progress
 
 /* Clear counters on a fresh ON/INIT. */
@@ -29,7 +29,7 @@ void Tower_Cancel(void) {
     bannerSamples = 0;
 }
 
-/* Validate a separate banner without repeatedly firing at one TOP=1. */
+/* Validate a separate banner without repeatedly firing at one detection. */
 TowerBannerResult Tower_Detect(uint32_t now, int banner, int eligible) {
     if (!banner) {
         if (!clearTracking) {
@@ -59,7 +59,6 @@ void Tower_StartShot(uint32_t now) {
     if (!armed || shotActive || shots >= TOWER_TARGET_COUNT) return;
     Motor_Stop();
     Servo_StartShot(now);
-    lastShotAt = now;
     shotActive = 1;
     bannerSamples = 0;
     armed = 0;
@@ -72,6 +71,9 @@ int Tower_Update(uint32_t now) {
     if (!Servo_UpdateShot(now)) return 0;
     ++shots;
     shotActive = 0;
+    lastShotAt = now;
+    clearTracking = 0; // Require a fresh 600-ms clear period after the shot
+    clearSince = 0;
     return 1;
 }
 

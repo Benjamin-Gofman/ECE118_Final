@@ -20,6 +20,9 @@
 #define TURN_REENTRY_MS       250  // Avoid repeated backup just after turning
 #define TAPE_LOSS_CONFIRM_MS  120  // Reject brief 000 gaps in tracking
 
+/* 0=UNKNOWN, 1=next detected tape is BOUNDARY */
+int Navigation_BoundaryKnown(void);
+
 /* Global navigation states */
 typedef enum {
     FIND_TAPE = 0,
@@ -30,7 +33,12 @@ typedef enum {
     OPP_APPROACH,
     OPP_SHOT,
     TOWER_SHOT,
-    DONE
+    DONE,
+    OPP_BACK_UP,
+    OPP_BYPASS_1,
+    OPP_BYPASS_2,
+    OPP_BYPASS_3,
+    OPP_BEACON_SHOT
 } RobotState;
 
 // ES_Framework.c, ES_Initialize() calls this to save the service priority and queue ES_INIT

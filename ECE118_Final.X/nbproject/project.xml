@@ -20,7 +20,7 @@
             <ns1:formatting>
                 <ns1:project-formatting-style>false</ns1:project-formatting-style>
             </ns1:formatting>
-            <sourceEncoding xmlns="http://www.netbeans.org/ns/make-project/1">UTF-8</sourceEncoding>
+            <sourceEncoding xmlns="http://www.netbeans.org/ns/make-project/1">ISO-8859-1</sourceEncoding>
             <make-dep-projects xmlns="http://www.netbeans.org/ns/make-project/1"/>
             <sourceRootList xmlns="http://www.netbeans.org/ns/make-project/1">
                 <sourceRootElem>C:\ECE118</sourceRootElem>

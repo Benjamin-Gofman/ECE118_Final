@@ -10,6 +10,7 @@
       <itemPath>Logger/Logger.h</itemPath>
       <itemPath>Logger/LoggerFlash.h</itemPath>
       <itemPath>Opponent.h</itemPath>
+      <itemPath>BeaconDetector.h</itemPath>
       <itemPath>Tower.h</itemPath>
       <itemPath>Servo.h</itemPath>
       <itemPath>ES_Configure.h</itemPath>
@@ -41,6 +42,8 @@
       <itemPath>Logger/Logger.c</itemPath>
       <itemPath>Logger/LoggerFlash.c</itemPath>
       <itemPath>Opponent.c</itemPath>
+      <itemPath>BeaconDetector.c</itemPath>
+      <itemPath>C:/ECE118/src/AD.c</itemPath>
       <itemPath>Tower.c</itemPath>
       <itemPath>Servo.c</itemPath>
       <itemPath>C:/ECE118/src/RC_Servo.c</itemPath>

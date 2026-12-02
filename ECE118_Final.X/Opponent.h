@@ -2,8 +2,7 @@
 #define OPPONENT_H
 #include <stdint.h>
 
-#define BEACON_INPUT PORTW03_BIT                   // Forward IR filter
-#define BEACON_TRIS PORTW03_TRIS                   // Configure the beacon pin as an input
+/* Beacon analog input is V4 (RB3/AN3), owned by BeaconDetector.c */
 
 #define OPP_RETRY_MS  3000                         // Retry scan if both towers are already finished
 #define OPP_TURN_MS 40                             // Smaller scan step to avoid skipping distant opponents
@@ -18,6 +17,11 @@
 #define OPP_APPROACH_MAX_MS 5000                   // Maximum forward approach without bumper contact
 #define BETWEEN_SHOTS_MS 200                       // Pause between feed cycles
 #define SHOT_COUNT 2                               // Required feed cycles
+#define OPP_BYPASS_SIDE_MS 700
+#define OPP_BYPASS_FORWARD_MS 700
+#define OPP_BYPASS_TURN_DEG10 780
+#define OPP_BYPASS_REVERSE_MS 400
+
 #define EXIT_TURN_DEG10 900                        // 90 degrees measured in simulator (0.1 degree units)
 #define EXIT_TURN_REAL_MS 1050                     // Calibrated estimate on PIC32: revise after testing
 #define EXIT_TURN_MAX_MS 1800                      // Maximum turn duration
@@ -74,4 +78,29 @@ void Opponent_Cancel(void);
 // Return the number of completed shots at the opponent
 unsigned char Opponent_ShotsCompleted(void);
 
+/* Numbered opponent obstacle bypass, independent of target scanning */
+void Opponent_StartBypass(uint32_t now);
+void Opponent_StartBypassRetry(uint32_t now);
+OpponentResult Opponent_BypassUpdate(uint32_t now);
+int Opponent_BypassStageNumber(void);
+void Opponent_BypassCancel(void);
+
+/* Opponent evidence is distinct from the analog beacon's PRESENT state.
+ * Side two allows one shot during repeat STEP 7, with TOP optional. */
+typedef enum {
+    OPPONENT_NONE = 0,
+    OPPONENT_SIDE_ONE = 1,
+    OPPONENT_SIDE_TWO = 2,
+    OPPONENT_BOTH = 3
+} OpponentStatus;
+OpponentStatus Opponent_GetStatus(void);
+const char *Opponent_StatusName(void);
+
+/* Record beacon evidence from one physical bumper contact */
+void Opponent_ContactBegin(int secondSide);
+void Opponent_ContactSample(void);
+void Opponent_ContactEnd(void);
+void Opponent_ResetSides(void);
+int Opponent_SidesConfirmed(void);
+int Opponent_ShotClaim(void);
 #endif

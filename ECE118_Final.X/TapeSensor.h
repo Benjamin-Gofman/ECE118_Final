@@ -32,7 +32,7 @@ char TapeSensor_Init(void);
  */
 char TapeSensor_ReadDirection(int reverse, unsigned char tape[6]);
 
-// Check top sensor: 1 = banner, 0 = no banner
+// Raw TOP input: 0 = banner detected, 1 = no banner
 /* Read the TOP tower-detection input if enabled. */
 unsigned char TapeSensor_CheckBanner(void);
 
