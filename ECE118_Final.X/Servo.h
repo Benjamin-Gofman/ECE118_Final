@@ -18,6 +18,9 @@
 #define BACK_OPEN_MS         2000  // Time the feeder stays open
 #define BRIDGE_AFTER_FEED_MS 5000  // Time the bridge stays down after the feeder closes
 
+#define OPP_FEEDER_OPEN_MS     700  // Time the feeder stays open for an opponent shot
+#define OPP_BRIDGE_HOLD_MS     500  // Time the bridge stays down after the feeder closes
+
 // Phases of one ball-release cycle
 typedef enum {
     SERVO_IDLE,
@@ -32,6 +35,7 @@ void Servo_Init(void);
 
 // Lower the bridge to start a shot
 void Servo_StartShot(uint32_t now);
+void Servo_StartOpponentShot(uint32_t now);
 
 // Advance the shot and return 1 after the bridge's closing delay
 int Servo_UpdateShot(uint32_t now);

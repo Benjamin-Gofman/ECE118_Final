@@ -15,7 +15,7 @@ from pathlib import Path
 
 # Simulator configuration. These values are fixed for the current test setup.
 # The angle-test runner calls main(start_pose=...) directly.
-AUTO_PAUSE = True  # True pauses after STEP x; False runs continuously
+AUTO_PAUSE = False  # True pauses after STEP x; False runs continuously
 SIMULATION_DURATION_S = 120.0
 MOTOR_RPM_AT_FULL_PWM = 100.0
 LEFT_MOTOR_SIGN = 1
@@ -324,8 +324,6 @@ def main(start_pose=None, verbose=True):
     dll.SimHost_IsDrivingInReverse.restype = ctypes.c_ubyte
     dll.SimHost_BoundaryKnown.argtypes = []
     dll.SimHost_BoundaryKnown.restype = ctypes.c_ubyte
-    dll.SimHost_OpponentStatus.argtypes = []
-    dll.SimHost_OpponentStatus.restype = ctypes.c_int
 
     client = get_remote_client()
     sim = client.require('sim')
@@ -345,9 +343,6 @@ def main(start_pose=None, verbose=True):
 
     # 'Top' is the actual banner vision sensor name in Robot.simscene.xml.
     BANNER = sim.getObject('/Robot/TapeSensors/Top')
-    OPPONENT_OBJECT = optional_proximity_sensor(sim, '/Opponent')
-    if OPPONENT_OBJECT is None:
-        print('TOP opponent detection unavailable: /Opponent object not found', flush=True)
 
     # Only the physical front bumper is used by this minimal navigator.
     FRONT_RAY = optional_proximity_sensor(sim, '/Robot/TapeSensors/Forward')
@@ -365,8 +360,6 @@ def main(start_pose=None, verbose=True):
     previous_log_bucket = -1
     previous_boundary_log_bucket = -1
     previous_state = None
-    last_opponent_top_log_bucket = -1
-    top_detection_error_reported = False
     previous_shots = 0
     previous_tower_shots = 0
     previous_bumper = None
@@ -409,47 +402,19 @@ def main(start_pose=None, verbose=True):
             ]
             banner_detected, banner_brightness, banner_white_fraction = get_white_banner_sensor(
                 sim, BANNER, BANNER_WHITE_MIN, BANNER_MIN_WHITE_FRACTION)
-            # The same TOP camera can detect a banner or the Opponent object.
-            # Restrict opponent-specific detection to a confirmed second side,
-            # so ordinary tower detection is unchanged before that point.
-            side_two_known = bool(dll.SimHost_OpponentStatus() & 2)
-            opponent_top_seen = False
-            if side_two_known and OPPONENT_OBJECT is not None:
-                # Test the actual TOP camera against the opponent object.
-                # No detection is injected based on elapsed time or step number.
-                try:
-                    opponent_top_seen = bool(sim.checkVisionSensor(BANNER, OPPONENT_OBJECT)[0])
-                except Exception as exc:
-                    if not top_detection_error_reported:
-                        print(f'TOP opponent visibility check failed: {exc}', flush=True)
-                        top_detection_error_reported = True
-            if side_two_known and int(now * 4) != last_opponent_top_log_bucket:
-                print(f't={now:6.2f}s  OPPONENT TOP SOURCE: BANNER={banner_detected} CAMERA_OPPONENT={int(opponent_top_seen)} TOP={0 if banner_detected or opponent_top_seen else 1} STATUS={dll.SimHost_OpponentStatus()}', flush=True)
-                last_opponent_top_log_bucket = int(now * 4)
-            # Active LOW on both the simulator and the real robot
-            banner_bit = 0 if (banner_detected or opponent_top_seen) else 1
+            # Match the real PIC32 TOP input: 0 = banner detected, 1 = clear
+            banner_bit = 0 if banner_detected else 1
             bits = [item[0] for item in readings] + [banner_bit]
             dll.SimHost_SetSensors(*bits)
             # One front-bumper input only. Debounced before passing to PIC32 C logic.
             raw_bumper = bumper_pressed(sim, FRONT_BUMPER, BUMPER_FORCE_THRESHOLD_N) if FRONT_BUMPER is not None else 0
             bumper = front_bumper_filter.update(raw_bumper, now)
-            previous_bumper_before_update = previous_bumper
             if previous_bumper is not None and bumper != previous_bumper:
                 print(f't={now:6.2f}s  FRONT_BUMPER {previous_bumper} -> {bumper}', flush=True)
             previous_bumper = bumper
             dll.SimHost_SetBumperPressed(bumper)
             opponent_bit = proximity_detected(sim, FRONT_RAY)
             dll.SimHost_SetOpponentDetected(opponent_bit)
-            # V4 analog signal is derived from this ray in SimHost.c
-            # Print the actual source whenever FB releases; do not invent a detection
-            if previous_bumper is not None and bumper == 0 and previous_bumper_before_update == 1:
-                mv = 1968 if opponent_bit else 1774
-                ray_result = sim.readProximitySensor(FRONT_RAY)
-                ray_hit = bool(ray_result and ray_result[0])
-                ray_alias = 'NONE'
-                if ray_hit and len(ray_result) >= 4 and ray_result[3] is not None and ray_result[3] >= 0:
-                    ray_alias = sim.getObjectAlias(ray_result[3], -1)
-                print(f't={now:6.2f}s  BEACON SIM V4 SOURCE: FRONT_RAY={opponent_bit} HIT={int(ray_hit)} OBJECT={ray_alias} raw={610 if opponent_bit else 550} approx={mv}mV', flush=True)
             # Pass actual CoppeliaSim yaw to stop a full 360-degree scan.
             yaw_deg = math.degrees(sim.getObjectOrientation(robot, -1)[2])
             dll.SimHost_SetHeadingTenths(round(yaw_deg * 10))
@@ -528,8 +493,7 @@ def main(start_pose=None, verbose=True):
                       f'  FB={bumper if FRONT_BUMPER is not None else "N/A"}'
                       f'  STATE={colored_state(state)}'
                       f'  {colored_pwm(left_pwm.value, right_pwm.value)}'
-                      f'  {"BOUNDARY" if dll.SimHost_BoundaryKnown() else "UNKNOWN"}'
-                      f'  OPPONENT_STATUS={dll.SimHost_OpponentStatus()}')
+                      f'  {"BOUNDARY" if dll.SimHost_BoundaryKnown() else "UNKNOWN"}')
                 angle_log(sim, robot, LEFT_MOTOR, RIGHT_MOTOR, now, bits, state, 'POSE', left_pwm.value, right_pwm.value)
                 previous_log_bucket = bucket
 

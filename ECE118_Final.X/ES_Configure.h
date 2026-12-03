@@ -1,6 +1,12 @@
 #ifndef ES_CONFIGURE_H
 #define ES_CONFIGURE_H
 
+#ifdef ECE118_SIM_DRIVE
+#define BEACON_BENCH_TEST 0
+#else
+#define BEACON_BENCH_TEST 1  // Report V4 with the drive motors stopped
+#endif
+
 #define ENABLE_FRONT_SENSORS  1  // Enable FL, FM, FR tape sensors for line following
 #define ENABLE_BACK_SENSORS   1  // Enable RL, RM, RR tape sensors for line following
 #define ENABLE_TOP_SENSOR     1  // Enable TOP sensor for banner detection and shooting

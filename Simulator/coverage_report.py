@@ -12,7 +12,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent / 'ECE118_Final.X'
 OUT = HERE / 'coverage_angles'
-SOURCES = {'SimHost.c', 'Navigation.c', 'TapeSensor.c', 'Opponent.c', 'Tower.c'}
+SOURCES = {'SimHost.c', 'Navigation.c', 'TapeSensor.c', 'Opponent.c', 'Tower.c', 'BeaconDetector.c'}
 LINE_RE = re.compile(r'^\s*(?P<count>[^:]+):\s*(?P<line>\d+):(?P<code>.*)$')
 FUNC_RE = re.compile(r'^function (?P<name>.*?) called (?P<count>\d+)')
 BRANCH_RE = re.compile(r'^branch\s+(?P<id>\d+)\s+(?:taken\s+(?P<count>\d+)|(?P<never>never executed))')

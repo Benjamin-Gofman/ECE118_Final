@@ -113,6 +113,9 @@ static void Logger_PollCommand(void) {
 
 /* Initialize UART logging, timers, and Flash Logger */
 void Logger_Init(void) {
+    // Keep both motor-enable inputs digital after ADC initialization
+    AD1PCFGSET = (1u << 13) | (1u << 3);
+    TRISBSET = (1u << 13) | (1u << 3);
     head = tail = commandLen = 0;
 
     lastState = lastDir = -1;

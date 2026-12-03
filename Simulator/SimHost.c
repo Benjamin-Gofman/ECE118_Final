@@ -14,8 +14,8 @@
 #include "Opponent.h"
 #include "Tower.h"
 #include "Servo.h"
-#include "AD.h"
 #include "ES_Framework.h"
+#include "AD.h"
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
 #else
@@ -31,16 +31,6 @@ unsigned char sim_rear_bumper_input = 1;
 unsigned char sim_rear_bumper_tris = 1;
 unsigned char sim_opponent_detected = 0;
 unsigned char sim_opponent_tris = 1;
-static uint16_t sim_beacon_raw = 550; // 1774 mV: ABSENT by default
-static unsigned int sim_adc_pins;
-EXPORT void SimHost_SetBeaconRaw(int raw) {
-    if (raw >= 0 && raw <= 1023) sim_beacon_raw = (uint16_t)raw;
-}
-unsigned int AD_Init(void) { return 1; }
-unsigned int AD_AddPins(unsigned int mask) { sim_adc_pins |= mask; return 1; }
-unsigned int AD_ActivePins(void) { return sim_adc_pins; }
-unsigned int AD_IsNewDataReady(void) { return 1; }
-unsigned int AD_ReadADPin(unsigned int pin) { return pin == AD_PORTV4 ? sim_beacon_raw : 0xffffu; }
 static int pwm_left, pwm_right;
 static int dir_left = FORWARD, dir_right = FORWARD;
 static uint32_t sim_clock_ms, next_nav_timer_ms;
@@ -94,11 +84,22 @@ void Motor_Reverse(unsigned int speed) { Motor_Direction(REVERSE); Motor_Speed(s
 /* Command a rightward simulated pivot. */
 void Motor_TurnRight(unsigned int speed) { Motor_SetLeftDirection(FORWARD); Motor_SetRightDirection(REVERSE); Motor_Speed(speed); }
 
-/* Simulator-only nonblocking timing for the two servo shot phases. */
+/* Track servo cycle timing in the simulator */
 static int sim_servo_phase;
 static uint32_t sim_servo_since;
 void Servo_Init(void) { sim_servo_phase = 0; sim_servo_since = 0; }
-void Servo_StartShot(uint32_t now) { sim_servo_phase = 1; sim_servo_since = now; }
+static uint32_t sim_feeder_open_ms;
+static uint32_t sim_bridge_hold_ms;
+
+static void StartShot(uint32_t now, uint32_t open_ms, uint32_t hold_ms) {
+    sim_feeder_open_ms = open_ms;
+    sim_bridge_hold_ms = hold_ms;
+    sim_servo_phase = 1;
+    sim_servo_since = now;
+}
+
+void Servo_StartShot(uint32_t now) { StartShot(now, BACK_OPEN_MS, BRIDGE_AFTER_FEED_MS); }
+void Servo_StartOpponentShot(uint32_t now) { StartShot(now, OPP_FEEDER_OPEN_MS, OPP_BRIDGE_HOLD_MS); }
 int Servo_UpdateShot(uint32_t now) {
     uint32_t elapsed = now - sim_servo_since;
     switch (sim_servo_phase) {
@@ -106,10 +107,10 @@ int Servo_UpdateShot(uint32_t now) {
             if (elapsed >= BETWEEN_GATES_MS) { sim_servo_phase = 2; sim_servo_since = now; }
             break;
         case 2:
-            if (elapsed >= BACK_OPEN_MS) { sim_servo_phase = 3; sim_servo_since = now; }
+            if (elapsed >= sim_feeder_open_ms) { sim_servo_phase = 3; sim_servo_since = now; }
             break;
         case 3:
-            if (elapsed >= BRIDGE_AFTER_FEED_MS) { sim_servo_phase = 4; sim_servo_since = now; }
+            if (elapsed >= sim_bridge_hold_ms) { sim_servo_phase = 4; sim_servo_since = now; }
             break;
         case 4:
             if (elapsed >= BETWEEN_GATES_MS) { sim_servo_phase = 0; return 1; }
@@ -136,11 +137,7 @@ void Logger_Send(const char *message) {
             printf("\033[5;97mSTEP %d\033[0m%s", number, message + consumed);
         } else fputs(message, stdout);
         fflush(stdout);
-    } else if (message &&
-               (strncmp(message, "BRANCH ", 7) == 0 ||
-                strncmp(message, "BEACON ", 7) == 0 ||
-                strncmp(message, "OPPONENT CONFIRMED:", 19) == 0 ||
-                strncmp(message, "OPPONENT SHOT", 13) == 0)) {
+    } else if (message && strncmp(message, "BRANCH ", 7) == 0) {
         fputs(message, stdout);
         fflush(stdout);
     }
@@ -172,8 +169,6 @@ uint8_t ES_PostToService(uint8_t priority, ES_Event event) {
 EXPORT void SimHost_Init(void) {
     sim_bumper_input = 1;
     sim_opponent_detected = 0;
-    sim_beacon_raw = 550;
-    sim_adc_pins = 0;
     sim_clock_ms = next_nav_timer_ms = 0;
     timer_active = 0;
     for (int i = 0; i < 7; ++i) sim_tape_pins[i] = 0;
@@ -193,10 +188,18 @@ EXPORT void SimHost_SetSensors(unsigned char fl, unsigned char fm,
 EXPORT void SimHost_SetHeadingTenths(int yawTenths) {
     Opponent_SetHeadingTenths(yawTenths);
 }
+/* Supply simulated ADC readings to the real beacon detector */
+char AD_AddPins(unsigned int pins) { return pins == AD_PORTV4 ? SUCCESS : ERROR; }
+unsigned int AD_ActivePins(void) { return AD_PORTV4; }
+char AD_IsNewDataReady(void) { return 1; }
+unsigned int AD_ReadADPin(unsigned int pin) {
+    if (pin != AD_PORTV4) return 0xffffu;
+    return sim_opponent_detected ? 620u : 510u;
+}
+
 /* Set simulated forward-beam detection. */
 EXPORT void SimHost_SetOpponentDetected(unsigned char detected) {
     sim_opponent_detected = detected ? 1 : 0;
-    sim_beacon_raw = detected ? 610 : 550; /* 1968 mV vs 1774 mV */
 }
 /* Return completed simulated opponent shots. */
 EXPORT unsigned char SimHost_GetShotsCompleted(void) { return Opponent_ShotsCompleted(); }
@@ -248,4 +251,4 @@ extern void __gcov_reset(void);
 EXPORT void SimHost_CoverageReset(void) { __gcov_reset(); }
 #endif
 
-EXPORT int SimHost_OpponentStatus(void) { return (int)Opponent_GetStatus(); }
+void Logger_RawReply(const char *message) { Logger_Send(message); }

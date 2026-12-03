@@ -12,6 +12,9 @@
  * FL can interrupt bypass step 7 after the bumper check.
  */
 #include <xc.h>
+
+#define OPP_SHOT_TEST_PIVOT 0
+#define OPP_SHOT_TEST_PIVOT_MS OPP_BYPASS_TURN_MS
 #include <IO_Ports.h>
 #include "Navigation.h"
 #include "Motor.h"
@@ -36,16 +39,14 @@ static int lostTapePending = 0; // Debounce brief gaps without losing tracking
 static int runWasEnabled = 0; // Detect inferred OFF -> ON transition
 static int opponentDone = 0; // Two opponent feed cycles have completed
 static int opponentPending = 0; // FB arrived while a tower was firing
-static int bypassRetry = 0;
-static int bypassStepReported = 0;
-static int bypassSecondReached = 0;
-static int beaconSecondContact = 0;
-static int beaconReleaseStarted = 0;
-static uint32_t beaconReleaseAt = 0;
-static int beaconShotPending = 0;
-static int beaconShotDone = 0;
-static int opponentTopSamples = 0; // Reset after opponent shot
-static int beaconResetOnTape = 0;
+// Keep only state not already available from bypassRetry or Opponent_GetStatus
+static int bypassRetry = 0;         // STEP 10-12 retry is active
+static int bypassStepReported = 0;  // Last logged STEP, avoids duplicate messages
+static int bypassSecondReached = 0; // STEP 9 reached, next FB is second-side contact
+static uint32_t bumpBeaconSince;
+static int bumpBeaconChecking;
+static int beaconShotServoStarted;
+
 static int fbRetreatForOpponent = 0; // This BACK_UP precedes opponent action
 static uint32_t lostTapeSince = 0; // Time when the robot lost the tape
 static uint32_t stepSince = 0; // Start time of current mode
@@ -116,10 +117,7 @@ static void StartNewRun(uint32_t now) {
     bypassRetry = bypassStepReported = bypassSecondReached = 0;
     Opponent_BypassCancel();
     Beacon_Reset(now);
-    beaconSecondContact = beaconShotPending = beaconShotDone = beaconResetOnTape = 0;
-    beaconReleaseStarted = 0;
-    beaconReleaseAt = 0;
-    opponentTopSamples = 0;
+    bumpBeaconChecking = 0;
     Logger_Send("STEP 1 FIND_TAPE / FOLLOW_TAPE\r\n");
     nextOpponentScanAt = 0;
     reacquiringAfterTower = 0;
@@ -143,6 +141,12 @@ static void StartNewRun(uint32_t now) {
 
 /* Read sensors and update navigation, motor commands, and logging on each timer tick */
 static void Tick(uint32_t now) {
+#if BEACON_BENCH_TEST
+    Motor_Stop();
+    Beacon_Poll(now);
+    Logger_Service(now);
+    return;
+#endif
     unsigned char tape[6] = {0}; // FL,FM,FR,RL,RM,RR: 1=black tape
     int fb = FrontBumper(); // Current front bumper status
     int left, mid, right; // Three sensors at leading end
@@ -174,19 +178,24 @@ static void Tick(uint32_t now) {
         return;
     }
 
+    // Keep the beacon test latched until the next run
+    if (OPP_SHOT_TEST_PIVOT && state == OPP_BEACON_SHOT) {
+        if (!fb && now - stepSince < OPP_SHOT_TEST_PIVOT_MS)
+            Motor_TurnRight(SLOW_PWM);
+        else
+            Motor_Stop();
+        TapeSensor_ReadDirection(reverseDrive, tape);
+        Logger_Update(now, state, reverseDrive, fb, tape);
+        return;
+    }
+
     // FB is the highest-priority navigation input on every enabled tick
     // A fresh press cancels any active action and starts the 12-step bypass
     if (fb && !bumperWasPressed && state != OPP_BACK_UP) {
         bypassRetry = bypassSecondReached || state == OPP_BYPASS_2 ||
                 state == OPP_BYPASS_3;
-        beaconShotPending = 0;
-        opponentTopSamples = 0;
-        beaconSecondContact = bypassRetry && !beaconShotDone;
-        // Arm this contact; sample V4 only after FB is physically released
         if (ENABLE_FORWARD_SENSOR) Beacon_Stop();
-        beaconReleaseStarted = 0;
-        Opponent_ContactBegin(beaconSecondContact);
-        beaconResetOnTape = 1;
+        bumpBeaconChecking = 0;
         Logger_Send(bypassRetry ?
                 "STEP 10 STATE=OPP_BYPASS_2 ACTION=FB=1 RETRY SECOND BYPASS\r\n" :
                 "STEP 2 STATE=OPP_BYPASS_1 ACTION=START OPPONENT BYPASS FB=1\r\n");
@@ -207,12 +216,6 @@ static void Tick(uint32_t now) {
         Logger_Update(now, state, reverseDrive, fb, tape);
         return;
     }
-    // FB 1 -> 0: start the analog V4 scan during the remaining backup time
-    if (!fb && bumperWasPressed && state == OPP_BACK_UP) {
-        beaconReleaseStarted = 1;
-        beaconReleaseAt = now;
-        if (ENABLE_FORWARD_SENSOR) Beacon_Start(now);
-    }
     bumperWasPressed = fb;
 
     // Held FB must never allow forward motion or another state machine branch
@@ -226,43 +229,6 @@ static void Tick(uint32_t now) {
     // Read only the tape sensors at the leading end after the FB priority check
     TapeSensor_ReadDirection(reverseDrive, tape);
     banner = TapeSensor_CheckBanner() == TOP_DETECTED_LEVEL;
-
-    // A fresh tape path after the bypass ends clears both opponent-side results
-    if (beaconResetOnTape && !reverseDrive &&
-            (state == FIND_TAPE || state == FOLLOW_TAPE || state == BOUNDARY_TURN) &&
-            (tape[0] || tape[1] || tape[2])) {
-        Opponent_ResetSides();
-        Beacon_Stop();
-        beaconResetOnTape = 0;
-        beaconShotPending = 0;
-        beaconShotDone = 0;
-        opponentTopSamples = 0;
-        bypassSecondReached = 0;
-        Logger_Send("BEACON SIDES RESET: TAPE DETECTED\r\n");
-    }
-
-    // On the repeat STEP 7, the confirmed second-side beacon permits one shot.
-    // TOP=0 confirms the target; TOP=1 uses the planned fallback shot instead.
-    // Check before FL so tape cannot interrupt this specific shot opportunity.
-    if (beaconShotPending && bypassRetry && !beaconShotDone &&
-            (state == OPP_BYPASS_1 || state == OPP_BYPASS_2 || state == OPP_BYPASS_3) &&
-            Opponent_BypassStageNumber() == 7) {
-        if (Opponent_ShotClaim()) {
-            Logger_Send(banner ?
-                "OPPONENT SHOT: REPEAT STEP 7 TOP=0 TARGET DETECTED\r\n" :
-                "OPPONENT SHOT: REPEAT STEP 7 TOP=1 FALLBACK (NO TOP DETECTION)\r\n");
-            Opponent_BypassCancel();
-            beaconShotPending = 0;
-            opponentTopSamples = 0;
-            Motor_Stop();
-            Servo_StartShot(now);
-            SetState(OPP_BEACON_SHOT, now);
-            Logger_Update(now, state, reverseDrive, fb, tape);
-            return;
-        }
-        Logger_Send("OPPONENT SHOT SKIPPED: ALREADY CLAIMED\r\n");
-        beaconShotPending = 0;
-    }
 
     // Only FL can interrupt bypass step 7
     if (!reverseDrive && tape[0] &&
@@ -280,42 +246,55 @@ static void Tick(uint32_t now) {
     }
 
     if (state == OPP_BACK_UP) {
-        if (ENABLE_FORWARD_SENSOR) Beacon_Poll(now);
-        Opponent_ContactSample();
-        if ((now - stepSince) >= OPP_BYPASS_REVERSE_MS) {
-            // If FB was released late, allow 100 ms of valid ADC confirmation
-            // before advancing to STEP 4 or STEP 12
-            if (ENABLE_FORWARD_SENSOR && beaconReleaseStarted &&
-                    (uint32_t)(now - beaconReleaseAt) < BEACON_CONFIRM_MS + BEACON_SAMPLE_MS) {
-                Motor_Stop();
-                Logger_Update(now, state, reverseDrive, fb, tape);
-                return;
-            }
-            // Wait for FB release after the bounded reverse before moving forward
-            if (fb) {
-                Motor_Stop();
-                Logger_Update(now, state, reverseDrive, fb, tape);
-                return;
-            }
-            Opponent_ContactEnd();
-            if (ENABLE_FORWARD_SENSOR) Beacon_Stop();
-            beaconReleaseStarted = 0;
-            if (beaconSecondContact &&
-                    (Opponent_GetStatus() & OPPONENT_SIDE_TWO) && !beaconShotDone) {
-                beaconShotPending = 1;
-                Logger_Send("OPPONENT SIDE TWO CONFIRMED: SHOT ON REPEAT STEP 7\r\n");
-            }
-            if (bypassRetry) {
-                Opponent_StartBypassRetry(now);
-                SetState(OPP_BYPASS_3, now);
-            } else {
-                Opponent_StartBypass(now);
-                SetState(OPP_BYPASS_1, now);
-            }
-            bypassStepReported = 0;
-        } else {
+        if (now - stepSince < OPP_BYPASS_REVERSE_MS) {
             Motor_Reverse(NORMAL_PWM);
+            Logger_Update(now, state, reverseDrive, fb, tape);
+            return;
         }
+
+        Motor_Stop();
+        if (fb) {
+            if (bumpBeaconChecking) Beacon_Stop();
+            bumpBeaconChecking = 0;
+            Logger_Update(now, state, reverseDrive, fb, tape);
+            return;
+        }
+
+        if (ENABLE_FORWARD_SENSOR && !opponentDone) {
+            if (!bumpBeaconChecking) {
+                Beacon_Start(now);
+                bumpBeaconSince = now;
+                bumpBeaconChecking = 1;
+            }
+
+            Beacon_Poll(now);
+            if (Beacon_Present()) {
+                Beacon_Stop();
+                bumpBeaconChecking = 0;
+                Logger_Send("OPPONENT SHOT: BEACON CONFIRMED AFTER BACKUP\r\n");
+                beaconShotServoStarted = 0;
+                SetState(OPP_BEACON_SHOT, now);
+                Logger_Update(now, state, reverseDrive, fb, tape);
+                return;
+            }
+
+            if (now - bumpBeaconSince < BEACON_ADC_TIMEOUT_MS) {
+                Logger_Update(now, state, reverseDrive, fb, tape);
+                return;
+            }
+
+            Beacon_Stop();
+            bumpBeaconChecking = 0;
+        }
+
+        if (bypassRetry) {
+            Opponent_StartBypassRetry(now);
+            SetState(OPP_BYPASS_3, now);
+        } else {
+            Opponent_StartBypass(now);
+            SetState(OPP_BYPASS_1, now);
+        }
+        bypassStepReported = 0;
         Logger_Update(now, state, reverseDrive, fb, tape);
         return;
     }
@@ -335,10 +314,27 @@ static void Tick(uint32_t now) {
         }
         OpponentResult result = Opponent_BypassUpdate(now);
         if (result == OPP_FINISHED) {
-            bypassSecondReached = 1;
             Opponent_BypassCancel();
-            SetState(FIND_TAPE, now);
-            Logger_Send("STEP 9 STATE=FIND_TAPE ACTION=SEARCH FOR TAPE\r\n");
+            if (opponentDone) {
+                // Resume line tracking after a regular obstacle bypass
+                bypassRetry = bypassSecondReached = 0;
+                lostTapePending = recoverySearch = 0;
+                reacquiringAfterTower = tape[2] || !(tape[0] || tape[1]);
+                if (reacquiringAfterTower) {
+                    SetState(FIND_TAPE, now);
+                } else {
+                    lastTrackLeft = tape[0];
+                    lastTrackMid = tape[1];
+                    SetState(FOLLOW_TAPE, now);
+                }
+                Logger_Send("STEP 9 ACTION=RESUME TAPE NAVIGATION\r\n");
+            } else {
+                // Allow another bumper contact before starting a fresh scan
+                bypassSecondReached = 1;
+                SetState(FIND_TAPE, now);
+                nextOpponentScanAt = now + OPP_RETRY_MS;
+                Logger_Send("STEP 9 STATE=FIND_TAPE ACTION=WAIT FOR FB / THEN SCAN 360\r\n");
+            }
         } else if (result == OPP_NOT_FOUND) {
             Opponent_BypassCancel();
             SetState(FIND_TAPE, now);
@@ -355,21 +351,42 @@ static void Tick(uint32_t now) {
     }
 
     if (state == OPP_BEACON_SHOT) {
-        Motor_Stop();
-        if (Servo_UpdateShot(now)) {
-            beaconShotDone = 1;
-            opponentDone = 1;
-            Opponent_ResetSides();
-            Beacon_Stop();
-            beaconResetOnTape = 0;
-            bypassSecondReached = 0;
-            beaconShotPending = 0;
-            opponentTopSamples = 0;
-            Logger_Send("OPPONENT SHOT COMPLETE (ONE BALL)\r\n");
-            if (ENABLE_TOP_SENSOR && Tower_ShotsCompleted() >= TOWER_TARGET_COUNT)
-                SetState(DONE, now);
-            else
-                SetState(FIND_TAPE, now);
+        if (!beaconShotServoStarted && now - stepSince < OPP_BYPASS_TURN_MS) {
+            if (fb) Motor_Stop();
+            else Motor_TurnRight(SLOW_PWM);
+            Logger_Update(now, state, reverseDrive, fb, tape);
+            return;
+        }
+        if (!beaconShotServoStarted) {
+            Motor_Stop();
+            Servo_StartOpponentShot(now);
+            beaconShotServoStarted = 1;
+        }
+        if (opponentDone && !fb && now - stepSince < OPP_BYPASS_TURN_MS) {
+            SetPWM(-SLOW_PWM, SLOW_PWM);
+        } else {
+            Motor_Stop();
+            if (opponentDone) {
+                if (ENABLE_TOP_SENSOR && Tower_ShotsCompleted() >= TOWER_TARGET_COUNT)
+                    SetState(DONE, now);
+                else
+                    SetState(FIND_TAPE, now);
+            } else if (Servo_UpdateShot(now)) {
+                Opponent_RecordCompletedShot();
+                Logger_Send(Opponent_ShotsCompleted() < SHOT_COUNT ?
+                    "OPPONENT SHOT 1/2 FEED CYCLE COMPLETE\r\n" :
+                    "OPPONENT SHOT 2/2 FEED CYCLE COMPLETE\r\n");
+                if (Opponent_ShotsCompleted() < SHOT_COUNT) {
+                    Servo_StartOpponentShot(now);
+                } else {
+                    opponentDone = 1;
+                    Opponent_ResetSides();
+                    Beacon_Stop();
+                    bypassSecondReached = 0;
+                    stepSince = now;
+                    Logger_Send("OPPONENT: TWO SHOTS COMPLETE, TURN LEFT\r\n");
+                }
+            }
         }
         Logger_Update(now, state, reverseDrive, fb, tape);
         return;
@@ -404,6 +421,14 @@ static void Tick(uint32_t now) {
     // Opponent.c uses the forward IR filter to find the opponent beacon, then runs the two-shot sequence
     if (ENABLE_BUMPER && (state == OPP_SEARCH || state == OPP_APPROACH || state == OPP_SHOT)) {
         OpponentResult result = Opponent_Update(now);
+        if (OPP_SHOT_TEST_PIVOT && state == OPP_SEARCH &&
+                (result == OPP_TARGET_FOUND || Beacon_Present())) {
+            Motor_Stop();
+            Opponent_Cancel();
+            SetState(OPP_BEACON_SHOT, now);
+            Logger_Update(now, state, reverseDrive, fb, tape);
+            return;
+        }
         if (result == OPP_TARGET_FOUND) {
             SetState(OPP_APPROACH, now);
         } else if (result == OPP_SHOT_STARTED) {
@@ -511,6 +536,17 @@ static void Tick(uint32_t now) {
         if (Tower_Update(now)) {
             if (Tower_ShotsCompleted() >= TOWER_TARGET_COUNT && opponentDone) {
                 SetState(DONE, now);
+            } else if (ENABLE_FORWARD_SENSOR && ENABLE_BUMPER &&
+                    Tower_ShotsCompleted() >= TOWER_TARGET_COUNT && !opponentDone) {
+                // Both towers are finished: pivot 360 in place before any forward drive
+                // The existing Opponent SCAN finds the forward IR heading, then APPROACH drives
+                opponentPending = 0;
+                fbRetreatForOpponent = 0;
+                reverseDrive = 0;
+                Motor_Stop();
+                Logger_Send("OPPONENT SEARCH: TOWER 2 COMPLETE, SCAN 360 IN PLACE\r\n");
+                Opponent_StartAfterTowers(now);
+                SetState(OPP_SEARCH, now);
             } else if (!opponentDone && opponentPending) {
                 // Finish releasing the ball before backing away from the opponent
                 Logger_Send("BRANCH NAV 7: deferred FB after tower feed\r\n");
@@ -531,6 +567,20 @@ static void Tick(uint32_t now) {
                 }
             }
         }
+        Logger_Update(now, state, reverseDrive, fb, tape);
+        return;
+    }
+
+    // STEP 9 reached without another bumper hit: search for the opponent again
+    // Bumper priority above this block still starts STEP 10 if an obstacle is hit
+    if (ENABLE_FORWARD_SENSOR && ENABLE_BUMPER && !opponentDone &&
+            Tower_ShotsCompleted() >= TOWER_TARGET_COUNT && bypassSecondReached &&
+            state == FIND_TAPE && !fb &&
+            (int32_t)(now - nextOpponentScanAt) >= 0) {
+        Motor_Stop();
+        Logger_Send("OPPONENT SEARCH: NO FB AFTER STEP 9, SCAN 360 AGAIN\r\n");
+        Opponent_StartAfterTowers(now);
+        SetState(OPP_SEARCH, now);
         Logger_Update(now, state, reverseDrive, fb, tape);
         return;
     }
@@ -692,11 +742,15 @@ ES_Event RunNavigation(ES_Event event) {
         lastTurnExitAt = 0;
         recentlyTurned = 0;
         stepSince = ES_Timer_GetTime();
-        if (ENABLE_FORWARD_SENSOR) Beacon_Init(stepSince);
         if (ENABLE_BUMPER || ENABLE_TOP_SENSOR) Servo_Init();
         if (ENABLE_BUMPER) Opponent_Init();
         if (ENABLE_TOP_SENSOR) Tower_Init();
         Logger_Init();
+        if (ENABLE_FORWARD_SENSOR || BEACON_BENCH_TEST) Beacon_Init(stepSince);
+#if BEACON_BENCH_TEST
+        Logger_RawReply("V4 BENCH TEST: MOTORS STOPPED\r\n");
+        Beacon_Start(stepSince);
+#endif
         // Reset ON/OFF launch state
         runWasEnabled = 0;
         ES_Timer_InitTimer(NAV_TIMER, TICK_MS);

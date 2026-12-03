@@ -9,7 +9,6 @@
 /* Initialize the board, then run the timer-based navigation service. */
 int main(void) {
     BOARD_Init(); /* Initializes the existing USB UART. */
-    /* This MPLAB project defines DISABLE_ADINIT, so initialize course ADC here once */
     AD_Init();
     Motor_Init();
     TapeSensor_Init();

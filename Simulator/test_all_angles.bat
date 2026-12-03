@@ -28,14 +28,15 @@ rem Delete obsolete report from an older version, if present.
 if exist coverage_report.txt del /q coverage_report.txt
 call clean_all.bat
 set "ECE118_COVERAGE=1"
-gcc -std=c11 -Wall -Wextra -Werror -O0 --coverage -DECE118_COVERAGE -shared -static -static-libgcc ^
+gcc -std=c11 -DECE118_SIM_DRIVE -Wall -Wextra -Werror -O0 --coverage -DECE118_COVERAGE -shared -static -static-libgcc ^
     -ISimulatorSupport -I"..\ECE118_Final.X" ^
     -o sim_robot.dll ^
     SimHost.c ^
     "..\ECE118_Final.X\Navigation.c" ^
     "..\ECE118_Final.X\TapeSensor.c" ^
     "..\ECE118_Final.X\Opponent.c" ^
-    "..\ECE118_Final.X\Tower.c"
+    "..\ECE118_Final.X\Tower.c" ^
+    "..\ECE118_Final.X\BeaconDetector.c"
 if errorlevel 1 (
     color 0C
     echo [ERROR] DLL build failed.

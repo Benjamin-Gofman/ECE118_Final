@@ -5,8 +5,6 @@
 /* Beacon analog input is V4 (RB3/AN3), owned by BeaconDetector.c */
 
 #define OPP_RETRY_MS  3000                         // Retry scan if both towers are already finished
-#define OPP_TURN_MS 40                             // Smaller scan step to avoid skipping distant opponents
-#define OPP_PAUSE_MS 160                           // Check beam between smaller turns
 #define OPP_FULL_TURN_MS 5000                      // PIC32 estimate for 360 degrees of active pivot
 #define OPP_EARLY_LEFT_DEG10 450                   // First scan leg: 45 degrees left
 #define OPP_EARLY_RIGHT_DEG10 900                  // Second scan leg: 90 degrees right
@@ -17,6 +15,7 @@
 #define OPP_APPROACH_MAX_MS 5000                   // Maximum forward approach without bumper contact
 #define BETWEEN_SHOTS_MS 200                       // Pause between feed cycles
 #define SHOT_COUNT 2                               // Required feed cycles
+#define OPP_BYPASS_TURN_MS 800
 #define OPP_BYPASS_SIDE_MS 700
 #define OPP_BYPASS_FORWARD_MS 700
 #define OPP_BYPASS_TURN_DEG10 780
@@ -77,6 +76,7 @@ void Opponent_Cancel(void);
 
 // Return the number of completed shots at the opponent
 unsigned char Opponent_ShotsCompleted(void);
+void Opponent_RecordCompletedShot(void);
 
 /* Numbered opponent obstacle bypass, independent of target scanning */
 void Opponent_StartBypass(uint32_t now);

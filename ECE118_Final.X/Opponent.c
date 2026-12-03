@@ -55,8 +55,6 @@ static int opponentShotClaimed;
 static int enabled, samples, shots;  // Beam gate, hit count, shot count.
 static int approachAfterScan;        // Require a new bumper contact after both towers.
 static int lastWasTurning;           // Whether last tick commanded a rotation.
-static int scanTurnActive;           // Current scan step is a rotation.
-static int scanTurnCommanded;        // Require at least one actual motor update per turn pulse.
 static int headingValid;             // Simulator provides measured YAW when available.
 static int lastHeading;              // Previous simulator heading in 0.1 degree units.
 static int headingTravel;            // Accumulated rightward turn in 0.1 degree units.
@@ -65,7 +63,6 @@ static int exitHeadingValid;         // Indicates whether the exit heading is va
 static int rearTapeSamples;          // Number of consecutive rear tape detections
 static int earlyScan;                // Short confirmation after FB; otherwise full scan.
 static int scanLeg;                  // 0=left 45, 1=right 90 for early scan.
-static uint32_t scanStepSince;       // Start time of the current scan step.
 static uint32_t phaseSince;          // Start time of current opponent stage.
 static uint32_t scanStartedAt;       // Time the latest opponent search began.
 static uint32_t turningMs;           // Accumulated active rotation time (PIC32 estimate).
@@ -191,7 +188,7 @@ static void BypassTurnLeft(void) {
 OpponentResult Opponent_BypassUpdate(uint32_t now) {
     uint32_t elapsed = now - bypassSince;
     int turnDone = (bypassYawValid && bypassTurnTenths >= OPP_BYPASS_TURN_DEG10) ||
-            (!bypassYawValid && elapsed >= EXIT_TURN_REAL_MS) ||
+            (!bypassYawValid && elapsed >= OPP_BYPASS_TURN_MS) ||
             elapsed >= EXIT_TURN_MAX_MS;
     switch (bypassPhase) {
         case BYPASS_RIGHT:
@@ -237,6 +234,7 @@ static OpponentResult Opponent_FailScan(void) {
     Motor_Stop();
     lastWasTurning = 0;
     enabled = 0;
+    Beacon_Stop(); // Stop V4 when a complete scan finds no opponent
     phase = FAILED;
     return OPP_NOT_FOUND;
 }
@@ -266,6 +264,10 @@ static int Opponent_Detected(void) {
 }
 
 /* Return completed feed-cycle count. */
+void Opponent_RecordCompletedShot(void) {
+    ++shots;
+}
+
 unsigned char Opponent_ShotsCompleted(void) {
     return shots;
 }
@@ -277,9 +279,8 @@ void Opponent_Cancel(void) {
     enabled = samples = 0;
     phase = IDLE;
     approachAfterScan = 0;
+    Beacon_Stop(); // Cancel active analog scan before changing phases
     lastWasTurning = 0;
-    scanTurnActive = 0;
-    scanTurnCommanded = 0;
     exitHeadingTravel = exitHeadingValid = rearTapeSamples = 0;
     Opponent_BypassCancel();
 }
@@ -292,12 +293,10 @@ void Opponent_Start(uint32_t now) {
     phaseSince = scanStartedAt = lastScanTick = now;
     turningMs = 0;
     lastWasTurning = headingValid = headingTravel = 0;
-    scanTurnActive = 1;
-    scanTurnCommanded = 0;
-    scanStepSince = now;
     approachAfterScan = 0;
     earlyScan = 1;
     scanLeg = 0;
+    Beacon_Start(now); // Read analog V4 continuously during opponent search
     phase = SCAN;
 }
 
@@ -372,11 +371,13 @@ void Opponent_SetHeadingTenths(int heading) {
 /* Advance opponent search and feeding without delays. */
 OpponentResult Opponent_Update(uint32_t now) {
     uint32_t elapsed = (now - phaseSince);
-    Motor_Stop(); /* No linear motion while looking or feeding. */
+    // Keep the motors turning continuously in SCAN; stop for other phases
+    if (phase != SCAN) Motor_Stop();
     /* Each phase determines scanning, shooting, or exit behavior. */
     switch (phase) {
         case SCAN:
         {
+            Beacon_Poll(now); // V4 works at a distance, without a bumper press
             /* Account for active pivot time; the real PIC32 has no yaw sensor. */
             uint32_t dt = now - lastScanTick;
             if (lastWasTurning) turningMs += dt;
@@ -386,6 +387,7 @@ OpponentResult Opponent_Update(uint32_t now) {
                 if (samples < OPP_CONFIRM_SAMPLES) ++samples;
             } else samples = 0;
             if (samples >= OPP_CONFIRM_SAMPLES) {
+                Beacon_Stop(); // Keep the acquired heading before approach
                 lastWasTurning = 0;
                 phaseSince = now;
                 if (approachAfterScan) {
@@ -411,9 +413,6 @@ OpponentResult Opponent_Update(uint32_t now) {
                         turningMs = 0;
                         lastScanTick = now;
                         lastWasTurning = 0;
-                        scanTurnActive = 1;
-                        scanTurnCommanded = 0;
-                        scanStepSince = now;
                         Motor_Stop();
                         return OPP_BUSY;
                     }
@@ -433,32 +432,10 @@ OpponentResult Opponent_Update(uint32_t now) {
                 Logger_Send("BRANCH OPP 5: scan safety timeout\r\n");
                 return Opponent_FailScan();
             }
-            /* Start the 40 ms pulse when we ACTUALLY command the motors. */
-            if (scanTurnActive) {
-                if (scanTurnCommanded &&
-                        (now - scanStepSince) >= OPP_TURN_MS) {
-                    scanTurnActive = 0;
-                    scanTurnCommanded = 0;
-                    scanStepSince = now;
-                } else {
-                    if (!scanTurnCommanded) {
-                        scanTurnCommanded = 1;
-                        scanStepSince = now;
-                    }
-                    Opponent_PivotScan();
-                    lastWasTurning = 1;
-                    return OPP_BUSY;
-                }
-            } else if ((now - scanStepSince) >= OPP_PAUSE_MS) {
-                scanTurnActive = 1;
-                scanTurnCommanded = 1;
-                scanStepSince = now;
-                Opponent_PivotScan();
-                lastWasTurning = 1;
-                return OPP_BUSY;
-            }
-            /* Motor_Stop() at function entry keeps the robot still during pause. */
-            lastWasTurning = 0;
+            // Smooth continuous pivot, ADC sampled every navigation tick (~10 ms)
+            // Heading is accumulated in 0.1 degrees, so 5-degree increments need no stops
+            Opponent_PivotScan();
+            lastWasTurning = 1;
             return OPP_BUSY;
         }
         case APPROACH:
@@ -474,7 +451,7 @@ OpponentResult Opponent_Update(uint32_t now) {
             Motor_Forward(FAST_PWM);
             return OPP_BUSY;
         case AIM_CONFIRMED:
-            Servo_StartShot(now);
+            Servo_StartOpponentShot(now);
             phase = FEEDING;
             return OPP_SHOT_STARTED;
         case FEEDING:
@@ -494,7 +471,7 @@ OpponentResult Opponent_Update(uint32_t now) {
             return OPP_BUSY;
         case BETWEEN_SHOTS:
             if (elapsed >= BETWEEN_SHOTS_MS) {
-                Servo_StartShot(now);
+                Servo_StartOpponentShot(now);
                 phase = FEEDING;
             }
             return OPP_BUSY;

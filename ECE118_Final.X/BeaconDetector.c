@@ -4,7 +4,17 @@
 #include <AD.h>
 #include "BeaconDetector.h"
 #include "Logger.h"
+#include "ES_Configure.h"
 
+#if BEACON_BENCH_TEST
+#define Beacon_Log Logger_RawReply
+#else
+#define Beacon_Log Logger_Send
+#endif
+
+#if !BEACON_BENCH_TEST && !defined(ECE118_SIM_DRIVE)
+#error "V4 bench build requires BEACON_BENCH_TEST because RB3 is used by the motor-enable check"
+#endif
 #define BEACON_ADC_PIN AD_PORTV4
 #define BEACON_MAX_SAMPLE_GAP_MS (3u * BEACON_SAMPLE_MS)
 
@@ -12,7 +22,7 @@ static BeaconDetector detector;
 static uint32_t startedAt, lastValidAt, lastReportAt;
 static uint8_t valid, fault, adcRequested, monitoring;
 
-/* Diagnostics only while a bumper-release V4 scan is active */
+/* Report V4 samples during either contact confirmation or 360-degree search */
 static void Beacon_Report(const char *label) {
     char msg[164];
     if (valid) {
@@ -26,7 +36,7 @@ static void Beacon_Report(const char *label) {
         snprintf(msg, sizeof(msg), "BEACON %s: V4 %s valid=0\r\n",
                 label, fault ? "FAULT" : "WAIT_ADC");
     }
-    Logger_Send(msg);
+    Beacon_Log(msg);
 }
 
 
@@ -70,7 +80,7 @@ int Beacon_Init(uint32_t now) {
     startedAt = lastValidAt = lastReportAt = now;
     if (AD_AddPins(BEACON_ADC_PIN) != SUCCESS) {
         fault = 1;
-        Logger_Send("BEACON FAULT: V4 AD_AddPins failed\r\n");
+        Beacon_Log("BEACON FAULT: V4 AD_AddPins failed\r\n");
         return 0;
     }
     adcRequested = 1;
@@ -85,15 +95,15 @@ void Beacon_Reset(uint32_t now) {
     startedAt = lastValidAt = lastReportAt = now;
 }
 
-/* Use ADC samples only during a bumper contact, without resetting the ADC hardware */
+/* Start ADC sample processing for bumper release or post-tower search */
 void Beacon_Start(uint32_t now) {
     Beacon_Reset(now);
     monitoring = adcRequested;
     if (monitoring) {
-        Logger_Send("BEACON CONTACT SCAN START V4 (on FB 1 -> 0)\r\n");
+        Beacon_Log("BEACON V4 SCAN START (CONTACT OR SEARCH)\r\n");
         Beacon_Report("START");
     } else {
-        Logger_Send("BEACON CONTACT SCAN UNAVAILABLE (ADC NOT READY)\r\n");
+        Beacon_Log("BEACON V4 SCAN UNAVAILABLE (ADC NOT READY)\r\n");
     }
 }
 
@@ -115,11 +125,11 @@ void Beacon_Poll(uint32_t now) {
             change = BeaconDetector_Update(&detector, (uint16_t)raw, now);
             valid = 1;
             lastValidAt = now;
-            if (change == BeaconFound) Logger_Send("BEACON FOUND V4\r\n");
-            if (change == BeaconLost) Logger_Send("BEACON LOST V4\r\n");
+            if (change == BeaconFound) Beacon_Log("BEACON FOUND V4\r\n");
+            if (change == BeaconLost) Beacon_Log("BEACON LOST V4\r\n");
         }
     }
-    if ((uint32_t)(now - lastReportAt) >= 100u) {
+    if ((uint32_t)(now - lastReportAt) >= (BEACON_BENCH_TEST ? 250u : 100u)) {
         Beacon_Report("SAMPLE");
         lastReportAt = now;
     }
@@ -127,7 +137,7 @@ void Beacon_Poll(uint32_t now) {
         valid = 0;
         fault = 1;
         BeaconDetector_Reset(&detector);
-        Logger_Send("BEACON FAULT: no fresh ADC sample on V4\r\n");
+        Beacon_Log("BEACON FAULT: no fresh ADC sample on V4\r\n");
     }
 }
 int Beacon_Valid(void) { return valid && !fault; }

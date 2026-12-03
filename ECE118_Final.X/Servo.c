@@ -1,6 +1,8 @@
 #include "Servo.h"
 
 static ServoPhase phase = SERVO_IDLE;
+static uint32_t feederOpenMs;
+static uint32_t bridgeHoldMs;
 static uint32_t phaseSince; // Start time of the current phase
 
 /* Register both servo pins and put the gates in their starting positions */ 
@@ -11,10 +13,20 @@ void Servo_Init(void) {
 }
 
 /* Lower the bridge and start the delay before opening the feeder */
-void Servo_StartShot(uint32_t now) {
+static void StartShot(uint32_t now, uint32_t openMs, uint32_t holdMs) {
+    feederOpenMs = openMs;
+    bridgeHoldMs = holdMs;
     RC_SetPulseTime(BRIDGE_SERVO_PIN, BRIDGE_OPEN_US);
     phase = SERVO_BRIDGE_OPENING;
     phaseSince = now;
+}
+
+void Servo_StartShot(uint32_t now) {
+    StartShot(now, BACK_OPEN_MS, BRIDGE_AFTER_FEED_MS);
+}
+
+void Servo_StartOpponentShot(uint32_t now) {
+    StartShot(now, OPP_FEEDER_OPEN_MS, OPP_BRIDGE_HOLD_MS);
 }
 
 /* Advance the shot on each timer tick and return 1 after the bridge's closing delay */
@@ -30,7 +42,7 @@ int Servo_UpdateShot(uint32_t now) {
             break;
 
         case SERVO_FEEDING:
-            if (elapsed < BACK_OPEN_MS) return 0;
+            if (elapsed < feederOpenMs) return 0;
 
             // Close the feeder while the bridge stays down
             RC_SetPulseTime(FEEDER_SERVO_PIN, BACK_CLOSED_US);
@@ -38,7 +50,7 @@ int Servo_UpdateShot(uint32_t now) {
             break;
 
         case SERVO_BRIDGE_HOLD:
-            if (elapsed < BRIDGE_AFTER_FEED_MS) return 0;
+            if (elapsed < bridgeHoldMs) return 0;
 
             RC_SetPulseTime(BRIDGE_SERVO_PIN, BRIDGE_CLOSED_US);
             phase = SERVO_CLOSING;
